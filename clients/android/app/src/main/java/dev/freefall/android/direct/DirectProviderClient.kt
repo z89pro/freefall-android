@@ -429,6 +429,7 @@ class DirectProviderClient(
             Regex("""(?i)^press\s+#\d+$""").matches(line) -> true
             Regex("""(?i)^scroll\s+-?\d+\s+-?\d+$""").matches(line) -> true
             Regex("""(?i)^(?:type|set_text)\s+".*"$""").matches(line) -> true
+            Regex("""(?i)^(?:open|launch)\s+.+$""").matches(line) && line.length <= 60 -> true
             Regex("""(?i)^highlight\s+.+$""").matches(line) && line.length <= 80 -> true
             else -> false
         }
@@ -923,7 +924,7 @@ class DirectProviderClient(
             appendLine("Active safety mode: ${mode.wireName}.")
             appendLine("Keep answers concise and direct for a phone screen.")
             appendLine("If the user asks you to perform a device action, propose one plain command per line prefixed with `CMD: ` using only:")
-            appendLine("CMD: tap <x> <y> | CMD: press #<n> | CMD: type \"<text>\" | CMD: scroll <dx> <dy> | CMD: back | CMD: home | CMD: highlight <label> | CMD: clear")
+            appendLine("CMD: open <app name> | CMD: press #<n> | CMD: type \"<text>\" | CMD: scroll <dx> <dy> | CMD: back | CMD: home | CMD: app_switch | CMD: tap <x> <y> | CMD: highlight <label> | CMD: clear")
             appendLine("Never include secrets, passwords, or multi-line JSON. If no device action is needed, just answer normally.")
         }
 

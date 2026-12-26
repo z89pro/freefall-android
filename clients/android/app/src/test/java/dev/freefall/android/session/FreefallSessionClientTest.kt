@@ -322,6 +322,43 @@ class FreefallSessionClientTest {
         client.disconnect()
     }
 
+    @Test
+    fun instantLiveCommandsExecuteImmediatelyAndOpenApps() {
+        val fakeAx = FakeAccessibilityBackend()
+        val client = FreefallSessionClient(
+            consentStore = ConsentStore(InMemoryConsentPersistence()),
+            accessibilityBackend = fakeAx,
+        )
+        client.updateSettings(AgentSettings(mode = Mode.BACKGROUND))
+
+        // Runs immediately even before connecting to any cloud API.
+        client.sendText("open YouTube")
+        client.sendText("WhatsApp kholo")
+        client.sendText("scroll down")
+        client.sendText("go back")
+
+        val actions = fakeAx.performedActions.map { it.second }
+        assertEquals(
+            listOf(
+                dev.freefall.android.core.AxAction.OpenApp("YouTube"),
+                dev.freefall.android.core.AxAction.OpenApp("WhatsApp"),
+                dev.freefall.android.core.AxAction.Scroll(0, 600),
+                dev.freefall.android.core.AxAction.Back,
+            ),
+            actions,
+        )
+        assertTrue(client.state.value.lastAnswer?.contains("Done:") == true)
+
+        // "open #3" must stay mapped to element tap rather than app launch.
+        val tapEl = dev.freefall.android.core.InstantCommandParser.parse("open #3")
+        assertEquals(3, tapEl?.targetElementNumber)
+        assertEquals(dev.freefall.android.core.AxAction.Click, tapEl?.action)
+
+        // Unknown prompt while disconnected must show a clear error instead of silently dropping.
+        client.sendText("summarize my unread chats")
+        assertTrue(client.state.value.feed.any { it.kind == FeedKind.ERROR && it.text.contains("API key") })
+    }
+
     private fun waitForEnvelope(
         queue: LinkedBlockingQueue<String>,
         expectedType: String,

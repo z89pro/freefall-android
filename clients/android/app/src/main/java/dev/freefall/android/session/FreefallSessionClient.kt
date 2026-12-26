@@ -416,7 +416,22 @@ class FreefallSessionClient(
             handleOfflineDemoPrompt(trimmed)
             return
         }
-        if (snap.connectionState != ConnectionState.CONNECTED || killSwitch.isStopped) return
+        if (killSwitch.isStopped) return
+
+        // Always execute deterministic everyday phone commands immediately (0 ms, works offline or with any API key).
+        val instant = InstantCommandParser.parse(trimmed)
+        if (instant != null && (snap.connectionState != ConnectionState.CONNECTED || snap.connectionMode == ConnectionMode.DIRECT_API)) {
+            executeInstantCommand(trimmed, instant, sourceLabel = "Freefall")
+            return
+        }
+
+        if (snap.connectionState != ConnectionState.CONNECTED) {
+            appendFeed(
+                FeedKind.ERROR,
+                "Add an API key in the API Key tab and tap 'Start Using Freefall' first.",
+            )
+            return
+        }
 
         if (snap.connectionMode == ConnectionMode.DIRECT_API) {
             handleDirectApiPrompt(trimmed)
@@ -994,17 +1009,25 @@ class FreefallSessionClient(
                 _state.update { it.copy(statusLabel = "Ready ($label)", errorMessage = null) }
             }
 
-            // Route every model-proposed command through the exact same client-side CommandGuard.
+        // Route every model-proposed command through the exact same client-side CommandGuard.
             for (cmdLine in result.proposedCommands) {
                 val cmdId = "direct-${nextCmdRef.getAndIncrement()}"
+                val elementNum = Regex("""#(\d+)""").find(cmdLine)?.groupValues?.get(1)?.toIntOrNull()
+                val elementRef = elementNum?.let {
+                    dev.freefall.android.protocol.ElementRef(table = "direct", n = it)
+                }
                 val decision = CommandGuard.checkCommand(
                     sessionMode = currentSettings.mode,
                     cmdMode = null,
                     line = cmdLine,
                     driveConsent = currentSettings.driveConsentGranted,
-                    targetBound = currentSettings.isPrivateMode || accessibilityBackend.frontmostPackage() != null,
+                    targetBound = currentSettings.isPrivateMode || accessibilityBackend.frontmostPackage() != null ||
+                        cmdLine.trim().lowercase().startsWith("open ") || cmdLine.trim().lowercase().startsWith("launch "),
                 )
-                executeGuardedCommand(WireCommand(cmdId = cmdId, line = cmdLine), decision)
+                executeGuardedCommand(
+                    WireCommand(cmdId = cmdId, line = cmdLine, element = elementRef),
+                    decision,
+                )
             }
         }
     }
@@ -1039,12 +1062,16 @@ class FreefallSessionClient(
         }
 
         val targetEl = instant.targetElementNumber?.let { n -> elements.firstOrNull { it.n == n } }
+        val isGlobalOrLaunch = instant.action is AxAction.OpenApp ||
+            instant.action is AxAction.Back ||
+            instant.action is AxAction.Home ||
+            instant.action is AxAction.AppSwitch
         val decision = CommandGuard.checkCommand(
             sessionMode = currentSettings.mode,
             cmdMode = null,
             line = instant.commandLine,
             driveConsent = currentSettings.driveConsentGranted,
-            targetBound = currentSettings.isPrivateMode || accessibilityBackend.frontmostPackage() != null,
+            targetBound = isGlobalOrLaunch || currentSettings.isPrivateMode || accessibilityBackend.frontmostPackage() != null,
         )
         appendFeed(FeedKind.USER, prompt)
         val wireCmd = WireCommand(
@@ -1055,12 +1082,18 @@ class FreefallSessionClient(
         val outcome = executeGuardedCommand(wireCmd, decision)
         val reply = if (outcome.ok) {
             if (decision is GuardDecision.PlanDryRun) {
-                "$sourceLabel dry-run plan: ${instant.summary} (`${instant.commandLine}`). No input executed."
+                "Preview mode (Dry-run): would run ${instant.summary}. Tap 'Dry-run' at the top to switch to Live."
             } else {
-                "$sourceLabel: ${instant.summary} done."
+                "Done: ${instant.summary}."
             }
         } else {
-            "$sourceLabel blocked: ${outcome.error ?: "command refused"}."
+            val friendlyError = when (outcome.error) {
+                "accessibility_service_disabled" -> "Turn on Accessibility for Freefall in Android Settings first."
+                "no_scrollable_target" -> "Nothing scrollable on this screen."
+                "stale_target" -> "Couldn't find that button on screen."
+                else -> outcome.error ?: "command refused"
+            }
+            "Couldn't run: $friendlyError"
         }
         _state.update {
             it.copy(
@@ -1292,6 +1325,11 @@ class FreefallSessionClient(
                 "home" -> AxAction.Home
                 "app_switch", "recents" -> AxAction.AppSwitch
                 "focus" -> AxAction.Focus
+                "open", "launch" -> {
+                    val appName = trimmed.substringAfter(' ', "").trim().trim('"', '\'')
+                    if (appName.isEmpty()) return null
+                    AxAction.OpenApp(appName)
+                }
                 "press", "click", "tap" -> {
                     if (parts.size >= 3 && !parts[1].startsWith("#")) {
                         val x = parts[1].toFloatOrNull() ?: return null

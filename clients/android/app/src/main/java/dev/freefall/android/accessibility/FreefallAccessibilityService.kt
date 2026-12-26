@@ -119,6 +119,9 @@ class FreefallAccessibilityService : AccessibilityService() {
                 val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
                 return AxActionResult(ok = ok, via = "ax-global", error = if (ok) null else "global_recents_failed")
             }
+            is AxAction.OpenApp -> {
+                return launchAppByName(action.appName)
+            }
             is AxAction.TapAt -> {
                 return AxActionResult(
                     ok = false,
@@ -194,9 +197,52 @@ class FreefallAccessibilityService : AccessibilityService() {
                 AxActionResult(ok = ok, via = "ax-scroll", error = if (ok) null else "ax_scroll_failed")
             }
 
-            AxAction.Back, AxAction.Home, AxAction.AppSwitch, is AxAction.TapAt -> {
+            AxAction.Back, AxAction.Home, AxAction.AppSwitch, is AxAction.OpenApp, is AxAction.TapAt -> {
                 AxActionResult(ok = false, via = "accessibility", error = "bad_command")
             }
+        }
+    }
+
+    private fun launchAppByName(rawName: String): AxActionResult {
+        val query = rawName.trim().lowercase()
+        if (query.isEmpty()) {
+            return AxActionResult(ok = false, via = "app-launch", error = "empty_app_name")
+        }
+        if (query == "settings" || query == "setting") {
+            return runCatching {
+                val intent = android.content.Intent(android.provider.Settings.ACTION_SETTINGS).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                AxActionResult(ok = true, via = "app-launch")
+            }.getOrElse {
+                AxActionResult(ok = false, via = "app-launch", error = "settings_launch_failed")
+            }
+        }
+
+        val pm = packageManager
+        val mainIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+            addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        }
+        val candidates = pm.queryIntentActivities(mainIntent, 0).mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+            val label = info.loadLabel(pm).toString().trim()
+            pkg to label
+        }
+        val match = candidates.firstOrNull { (_, label) -> label.equals(query, ignoreCase = true) }
+            ?: candidates.firstOrNull { (_, label) -> label.lowercase().startsWith(query) }
+            ?: candidates.firstOrNull { (_, label) -> label.lowercase().contains(query) }
+            ?: candidates.firstOrNull { (pkg, _) -> pkg.lowercase().contains(query) }
+            ?: return AxActionResult(ok = false, via = "app-launch", error = "App not found: $rawName")
+
+        return runCatching {
+            val launch = pm.getLaunchIntentForPackage(match.first)
+                ?: return AxActionResult(ok = false, via = "app-launch", error = "Cannot launch: ${match.second}")
+            launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launch)
+            AxActionResult(ok = true, via = "app-launch")
+        }.getOrElse { e ->
+            AxActionResult(ok = false, via = "app-launch", error = "Launch failed: ${e.message ?: match.second}")
         }
     }
 

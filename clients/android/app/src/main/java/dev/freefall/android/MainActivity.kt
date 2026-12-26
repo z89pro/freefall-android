@@ -193,6 +193,13 @@ class MainActivity : ComponentActivity() {
                 refreshPermissions()
             },
         )
+        sessionClient.updateSettings(settings)
+        if (settings.connectionMode == ConnectionMode.DIRECT_API) {
+            val savedKey = resolveKeyForConfig(settings.directConfig(), "")
+            if (savedKey.isNotBlank() || !settings.directProvider.requiresApiKey) {
+                connectSession(settings)
+            }
+        }
         sessionClient.setInteractiveUi(true)
 
         ScreenCaptureService.onStopRequested = { reason ->
@@ -254,6 +261,12 @@ class MainActivity : ComponentActivity() {
                         connectSession(settings)
                     },
                     onStartDemo = { startOfflineDemo() },
+                    onToggleLiveMode = { live ->
+                        val nextMode = if (live) Mode.BACKGROUND else Mode.DRY_RUN
+                        val updated = settings.copy(mode = nextMode)
+                        applySettings(updated)
+                        sessionClient.updateMode(nextMode, updated.driveConsentGranted)
+                    },
                     onEmergencyStop = { sessionClient.emergencyStop("Stopped by user") },
                     onSendPrompt = { prompt ->
                         spokenReply.stop()
@@ -579,12 +592,12 @@ class MainActivity : ComponentActivity() {
 
     private fun loadSettings(): AgentSettings {
         val prefs = getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
-        val savedMode = prefs.getString(KEY_MODE, Mode.DRY_RUN.wireName)
+        val savedMode = prefs.getString(KEY_MODE, Mode.BACKGROUND.wireName)
             ?.let { Mode.fromWire(it) }
-            ?: Mode.DRY_RUN
-        val savedConnMode = prefs.getString(KEY_CONNECTION_MODE, ConnectionMode.HOST_BRAIN.name)
+            ?: Mode.BACKGROUND
+        val savedConnMode = prefs.getString(KEY_CONNECTION_MODE, ConnectionMode.DIRECT_API.name)
             ?.let { runCatching { ConnectionMode.valueOf(it) }.getOrNull() }
-            ?: ConnectionMode.HOST_BRAIN
+            ?: ConnectionMode.DIRECT_API
         val savedProvider = prefs.getString(KEY_DIRECT_PROVIDER, DirectProvider.GEMINI.name)
             ?.let { runCatching { DirectProvider.valueOf(it) }.getOrNull() }
             ?: DirectProvider.GEMINI

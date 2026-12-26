@@ -37,6 +37,7 @@ class FakeAccessibilityBackend(
             AxAction.Click -> "ax-press"
             AxAction.Focus -> "ax-focus"
             is AxAction.SetText -> "ax-insert"
+            is AxAction.OpenApp -> "app-launch"
             else -> "ax-press"
         }
         return AxActionResult(ok = true, via = via)

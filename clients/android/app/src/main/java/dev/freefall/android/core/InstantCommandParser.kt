@@ -65,6 +65,20 @@ object InstantCommandParser {
             }
         }
 
+        // Open <app> (checked after TAP_NUM_RE so "open #3" taps element #3)
+        val openMatch = Regex("""^(?:open|launch|start)\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(trimmed.trimEnd('.', '!', '?'))
+            ?: Regex("""^(.+?)\s+(?:kholo|khol\s+do|open\s+karo|chalao|chala\s+do)$""", RegexOption.IGNORE_CASE).matchEntire(trimmed.trimEnd('.', '!', '?'))
+        openMatch?.let { match ->
+            val rawName = match.groupValues[1].trim().trim('"', '\'')
+            if (rawName.isNotEmpty() && !rawName.startsWith("#") && rawName.all { !it.isDigit() || rawName.any(Char::isLetter) }) {
+                return InstantCommand(
+                    commandLine = "open $rawName",
+                    action = AxAction.OpenApp(rawName),
+                    summary = "Open $rawName",
+                )
+            }
+        }
+
         // Type <text>
         TYPE_RE.matchEntire(trimmed)?.let { match ->
             var text = match.groupValues[1].trim()

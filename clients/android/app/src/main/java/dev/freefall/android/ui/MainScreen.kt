@@ -93,7 +93,7 @@ data class PermissionReadiness(
     val overlayReady: Boolean = false,
 )
 
-private val STARTER_CHIPS = listOf("Scroll down", "Go back", "Go home")
+private val STARTER_CHIPS = listOf("Open Settings", "Scroll down", "Go back", "Go home")
 
 @Composable
 fun MainScreen(
@@ -107,6 +107,7 @@ fun MainScreen(
     configuredCustomProfileIds: Set<String>,
     onConnectWithSettings: (AgentSettings) -> Unit,
     onStartDemo: () -> Unit,
+    onToggleLiveMode: (Boolean) -> Unit,
     onEmergencyStop: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onTogglePushToTalk: () -> Unit,
@@ -192,11 +193,13 @@ fun MainScreen(
                     voiceState = voiceState,
                     hasAnyKey = hasAnyKey,
                     isActive = isActive,
+                    isLiveMode = settings.mode != dev.freefall.android.protocol.Mode.DRY_RUN,
                     activeChipText = activeChipText,
                     draftText = draftText,
                     onDraftChange = { draftText = it },
                     onOpenApiKey = { currentTab = MainTab.API_KEY },
                     onStartDemo = onStartDemo,
+                    onToggleLiveMode = onToggleLiveMode,
                     onEmergencyStop = onEmergencyStop,
                     onSendPrompt = { text ->
                         onSendPrompt(text)
@@ -239,11 +242,13 @@ private fun HomeTabContent(
     voiceState: VoiceInputState,
     hasAnyKey: Boolean,
     isActive: Boolean,
+    isLiveMode: Boolean,
     activeChipText: String,
     draftText: String,
     onDraftChange: (String) -> Unit,
     onOpenApiKey: () -> Unit,
     onStartDemo: () -> Unit,
+    onToggleLiveMode: (Boolean) -> Unit,
     onEmergencyStop: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onTogglePushToTalk: () -> Unit,
@@ -265,7 +270,7 @@ private fun HomeTabContent(
             .statusBarsPadding()
             .imePadding(),
     ) {
-        // Minimal top bar: app name + clickable AI pill + Stop icon when active
+        // Minimal top bar: app name + clickable AI pill + Live/Dry-run toggle + Stop icon when active
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -296,15 +301,28 @@ private fun HomeTabContent(
                 )
             }
             Spacer(modifier = Modifier.weight(1f))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (isLiveMode) palette.ok.copy(alpha = 0.14f) else palette.warn.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, if (isLiveMode) palette.ok.copy(alpha = 0.45f) else palette.warn.copy(alpha = 0.45f)),
+                modifier = Modifier.clickable { onToggleLiveMode(!isLiveMode) },
+            ) {
+                Text(
+                    text = if (isLiveMode) "● Live" else "Dry-run",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (isLiveMode) palette.ok else palette.warn,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
             if (isActive || voiceState.isListening) {
                 IconButton(
                     onClick = onEmergencyStop,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
                         .background(palette.danger.copy(alpha = 0.14f)),
                 ) {
-                    Icon(Icons.Rounded.Stop, contentDescription = "Stop", tint = palette.danger, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Stop, contentDescription = "Stop", tint = palette.danger, modifier = Modifier.size(18.dp))
                 }
             }
         }

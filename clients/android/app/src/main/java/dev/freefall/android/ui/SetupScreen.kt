@@ -161,6 +161,11 @@ fun SetupScreen(
 
     fun buildUpdatedSettings(modelOverride: String = selectedModel): AgentSettings =
         settings.copy(
+            mode = if (settings.mode == dev.freefall.android.protocol.Mode.DRY_RUN) {
+                dev.freefall.android.protocol.Mode.BACKGROUND
+            } else {
+                settings.mode
+            },
             connectionMode = ConnectionMode.DIRECT_API,
             directProvider = if (activeCustom != null) DirectProvider.CUSTOM_OPENAI else selectedProvider,
             directModel = modelOverride.ifBlank { activeCustom?.selectedModel ?: selectedProvider.defaultModel },

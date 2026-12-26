@@ -60,6 +60,7 @@ sealed class AxAction {
     data object Back : AxAction()
     data object Home : AxAction()
     data object AppSwitch : AxAction()
+    data class OpenApp(val appName: String) : AxAction()
     data class TapAt(val x: Float, val y: Float) : AxAction()
 }
 
