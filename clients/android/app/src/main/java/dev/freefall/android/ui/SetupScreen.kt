@@ -881,6 +881,8 @@ private fun OfflineAndHfSubTab(
     var hfUrl by remember { mutableStateOf("") }
     var hfTokenDraft by remember { mutableStateOf("") }
     var showHfToken by remember { mutableStateOf(false) }
+    var showTokenSection by remember { mutableStateOf(false) }
+    var pendingRetryFile by remember { mutableStateOf<HfModelFile?>(null) }
     var isListingHf by remember { mutableStateOf(false) }
     var hfListResult by remember { mutableStateOf<HfRepoListResult?>(null) }
     var copiedPathNotice by remember { mutableStateOf<String?>(null) }
@@ -999,37 +1001,13 @@ private fun OfflineAndHfSubTab(
                             unfocusedContainerColor = palette.surface,
                         ),
                     )
-                    OutlinedTextField(
-                        value = hfTokenDraft,
-                        onValueChange = { hfTokenDraft = it },
-                        label = { Text(if (hasHfToken) "Replace HF Token (gated repos)" else "Optional HF Token (gated repos)") },
-                        placeholder = { Text(if (hasHfToken) "Saved securely in Keystore" else "hf_… (only for gated models)") },
-                        singleLine = true,
-                        visualTransformation = if (showHfToken) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (hasHfToken) {
-                                    IconButton(onClick = onDeleteHfToken) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete HF token", tint = palette.danger, modifier = Modifier.size(18.dp))
-                                    }
-                                }
-                                IconButton(onClick = { showHfToken = !showHfToken }) {
-                                    Icon(
-                                        imageVector = if (showHfToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                        contentDescription = "Toggle token visibility",
-                                        tint = palette.ink2,
-                                    )
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = palette.action,
-                            unfocusedBorderColor = palette.line,
-                            focusedContainerColor = palette.surface,
-                            unfocusedContainerColor = palette.surface,
-                        ),
-                    )
+                    val listNeedsToken = hfListResult?.ok == false && hfListResult?.requiresToken == true
+                    val downloadNeedsToken = activeDownload?.status == HfDownloadStatus.ERROR &&
+                        (activeDownload.error?.contains("401") == true ||
+                            activeDownload.error?.contains("403") == true ||
+                            activeDownload.error?.contains("token", ignoreCase = true) == true)
+                    val tokenPromptVisible = showTokenSection || listNeedsToken || downloadNeedsToken
+
                     Button(
                         onClick = {
                             val tokenToUse = hfTokenDraft.trim().takeIf { it.isNotEmpty() }
@@ -1037,9 +1015,14 @@ private fun OfflineAndHfSubTab(
                                 onSaveHfToken(tokenToUse)
                                 hfTokenDraft = ""
                             }
+                            pendingRetryFile = null
                             isListingHf = true
                             scope.launch {
-                                hfListResult = onListHfFiles(hfUrl.trim(), tokenToUse)
+                                val res = onListHfFiles(hfUrl.trim(), tokenToUse)
+                                hfListResult = res
+                                if (!res.requiresToken) {
+                                    showTokenSection = false
+                                }
                                 isListingHf = false
                             }
                         },
@@ -1053,6 +1036,114 @@ private fun OfflineAndHfSubTab(
                             Text("Listing files…")
                         } else {
                             Text("List / Fetch Model Files")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (hasHfToken) {
+                                "No token needed for public models · Token saved"
+                            } else {
+                                "No token needed for public models."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.ink2,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (hasHfToken) {
+                            TextButton(
+                                onClick = { showTokenSection = !showTokenSection },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    text = if (showTokenSection) "Hide token" else "Manage token",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.accentText,
+                                )
+                            }
+                        }
+                    }
+
+                    // Token box is hidden by default and auto-shown ONLY when Hugging Face replies 401/403 (or user opens Manage token).
+                    if (tokenPromptVisible) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.warn.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, palette.warn.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = if (listNeedsToken || downloadNeedsToken) {
+                                        "Server replied 401/403 — this repo is gated or private. Add a Hugging Face token to retry."
+                                    } else {
+                                        "Saved Hugging Face token (only sent if a repo asks for authentication)."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.warn,
+                                )
+                                OutlinedTextField(
+                                    value = hfTokenDraft,
+                                    onValueChange = { hfTokenDraft = it },
+                                    label = { Text(if (hasHfToken) "Replace HF Token" else "Hugging Face Token") },
+                                    placeholder = { Text(if (hasHfToken) "Saved securely in Keystore" else "hf_…") },
+                                    singleLine = true,
+                                    visualTransformation = if (showHfToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (hasHfToken) {
+                                                IconButton(onClick = onDeleteHfToken) {
+                                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete HF token", tint = palette.danger, modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                            IconButton(onClick = { showHfToken = !showHfToken }) {
+                                                Icon(
+                                                    imageVector = if (showHfToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = "Toggle token visibility",
+                                                    tint = palette.ink2,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = palette.action,
+                                        unfocusedBorderColor = palette.line,
+                                        focusedContainerColor = palette.surface,
+                                        unfocusedContainerColor = palette.surface,
+                                    ),
+                                )
+                                Button(
+                                    onClick = {
+                                        val tokenToUse = hfTokenDraft.trim().takeIf { it.isNotEmpty() }
+                                        if (tokenToUse != null) {
+                                            onSaveHfToken(tokenToUse)
+                                            hfTokenDraft = ""
+                                        }
+                                        val retryFile = pendingRetryFile
+                                        if (downloadNeedsToken && retryFile != null) {
+                                            onDownloadHfFile(retryFile, tokenToUse)
+                                        } else if (hfUrl.isNotBlank()) {
+                                            isListingHf = true
+                                            scope.launch {
+                                                val res = onListHfFiles(hfUrl.trim(), tokenToUse)
+                                                hfListResult = res
+                                                if (res.ok) showTokenSection = false
+                                                isListingHf = false
+                                            }
+                                        }
+                                    },
+                                    enabled = hfTokenDraft.isNotBlank() && (hfUrl.isNotBlank() || pendingRetryFile != null),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.action, contentColor = palette.actionText),
+                                ) {
+                                    Text("Save Token & Retry")
+                                }
+                            }
                         }
                     }
 
@@ -1138,7 +1229,10 @@ private fun OfflineAndHfSubTab(
                                                 )
                                             }
                                             OutlinedButton(
-                                                onClick = { onDownloadHfFile(file, hfTokenDraft.trim().takeIf { it.isNotEmpty() }) },
+                                                onClick = {
+                                                    pendingRetryFile = file
+                                                    onDownloadHfFile(file, hfTokenDraft.trim().takeIf { it.isNotEmpty() })
+                                                },
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                                             ) {
                                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp), tint = palette.accentText)
@@ -1552,7 +1646,7 @@ private fun TinyPresetCard(
                     }
                     if (preset.isGated) {
                         Surface(shape = RoundedCornerShape(6.dp), color = palette.warn.copy(alpha = 0.14f)) {
-                            Text("HF token", style = MaterialTheme.typography.labelSmall, color = palette.warn, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                            Text("Gated on HF", style = MaterialTheme.typography.labelSmall, color = palette.warn, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                         }
                     }
                     if (preset.isHeavyVision) {
