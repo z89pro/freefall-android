@@ -1,0 +1,19 @@
+Freefall Android Creator Studio — Bundled Offline Assets Notice
+================================================================
+
+1. Lemo-Opuscar style metadata (`styles_index.json`)
+   Source: https://github.com/lemomo-ai/lemo-opuscar
+   Copyright (c) 2026 SecondFirst Pty Ltd, trading as LemoLab
+   License: Documentation and descriptive style metadata are licensed under
+   Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0).
+   See upstream LICENSES/ and REUSE.toml for full file-by-file terms.
+   Non-commercial attribution applies to Lemo-Opuscar descriptive metadata;
+   do not remove this notice when redistributing.
+
+2. Instagram Creator Skills lexicons & rubrics (`slop.json`, `hooks.json`, `rubric.json`)
+   Copyright (c) 2026 Jake Schincariol
+   License: MIT License.
+
+3. Animation Skills style index (`animation_styles.json`)
+   Copyright (c) 2026 Artem Novitckii
+   License: MIT License.

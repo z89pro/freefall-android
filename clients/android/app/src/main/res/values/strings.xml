@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Freefall</string>
+    <string name="accessibility_service_label">Freefall Accessibility</string>
+    <string name="accessibility_service_description">Lets Freefall read non-sensitive screen structure and perform accessibility actions when you turn on Background or Drive mode. Password fields and their descendants are never read.</string>
+    <string name="capture_notification_channel_name">Screen Capture</string>
+    <string name="capture_notification_title">Freefall is sharing your screen</string>
+    <string name="capture_notification_text">Tap Stop in Freefall to end screen sharing immediately.</string>
+    <string name="overlay_notification_channel_name">Companion Overlay</string>
+    <string name="overlay_notification_title">Freefall overlay active</string>
+    <string name="overlay_notification_text">Floating status pill and Stop button are visible.</string>
+    <string name="action_stop">Stop</string>
+</resources>
