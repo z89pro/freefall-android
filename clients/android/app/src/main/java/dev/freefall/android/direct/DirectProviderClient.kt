@@ -3,6 +3,11 @@ package dev.freefall.android.direct
 import dev.freefall.android.core.RecipientDisclosure
 import dev.freefall.android.protocol.Mode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -445,8 +450,438 @@ class DirectProviderClient(
         return "HTTP $code: ${sanitizeError(raw, apiKey)}"
     }
 
+    /**
+     * Fetches the available model list from the configured provider endpoint.
+     * Enforces HTTPS for non-loopback hosts and never leaks API keys in errors.
+     */
+    suspend fun fetchModels(config: DirectApiConfig, apiKey: String = ""): ModelCatalogResult =
+        withContext(Dispatchers.IO) {
+            val cleanKey = apiKey.trim()
+            if (config.provider.requiresApiKey && cleanKey.isEmpty()) {
+                return@withContext ModelCatalogResult(
+                    ok = false,
+                    models = emptyList(),
+                    bestModelId = null,
+                    message = "Enter an API key first.",
+                    fetchLatencyMs = 0L,
+                    activeCount = 0,
+                    inactiveCount = 0,
+                )
+            }
+            val baseUrl = config.resolvedBaseUrl()
+            validateEndpointUrl(baseUrl, requiresApiKey = config.provider.requiresApiKey)?.let { err ->
+                return@withContext ModelCatalogResult(
+                    ok = false,
+                    models = emptyList(),
+                    bestModelId = null,
+                    message = err,
+                    fetchLatencyMs = 0L,
+                    activeCount = 0,
+                    inactiveCount = 0,
+                )
+            }
+
+            val startNs = System.nanoTime()
+            val primaryUrl = "$baseUrl/models"
+            try {
+                val req = buildModelsRequest(config.provider, primaryUrl, cleanKey)
+                val primaryResult = okHttpClient.newCall(req).execute().use { resp ->
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        val parsed = parseModelsResponse(config.provider, body)
+                        val ranked = rankFetchedModels(config.provider, parsed)
+                        val best = ranked.firstOrNull { it.isLatestPreferred }?.id ?: ranked.firstOrNull()?.id
+                        return@withContext ModelCatalogResult(
+                            ok = true,
+                            models = ranked,
+                            bestModelId = best,
+                            message = "Fetched ${ranked.size} model(s) from ${config.displayLabel()} in ${elapsedMs} ms.",
+                            fetchLatencyMs = elapsedMs,
+                            activeCount = 0,
+                            inactiveCount = 0,
+                        )
+                    }
+                    elapsedMs to extractSafeErrorMessage(resp.code, body, cleanKey)
+                }
+
+                // Local Ollama fallback: GET {origin}/api/tags when /v1/models fails/404s.
+                if (config.provider == DirectProvider.LOCAL_OLLAMA) {
+                    val tagsResult = fetchOllamaTagsFallback(baseUrl, cleanKey, startNs)
+                    if (tagsResult != null) return@withContext tagsResult
+                }
+
+                ModelCatalogResult(
+                    ok = false,
+                    models = emptyList(),
+                    bestModelId = null,
+                    message = primaryResult.second,
+                    fetchLatencyMs = primaryResult.first,
+                    activeCount = 0,
+                    inactiveCount = 0,
+                )
+            } catch (e: Exception) {
+                if (config.provider == DirectProvider.LOCAL_OLLAMA) {
+                    val tagsResult = fetchOllamaTagsFallback(baseUrl, cleanKey, startNs)
+                    if (tagsResult != null) return@withContext tagsResult
+                }
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val safeMsg = sanitizeError(e.message ?: e.javaClass.simpleName, cleanKey)
+                ModelCatalogResult(
+                    ok = false,
+                    models = emptyList(),
+                    bestModelId = null,
+                    message = "Failed to fetch models: $safeMsg",
+                    fetchLatencyMs = elapsedMs,
+                    activeCount = 0,
+                    inactiveCount = 0,
+                )
+            }
+        }
+
+    /**
+     * Runs a minimal fast ping probe against a single [modelId] (~8s timeout, 4 output tokens).
+     * Returns [ModelHealthStatus.ACTIVE] with [FetchedModel.pingMs] on 2xx, or [ModelHealthStatus.INACTIVE]
+     * with a redacted [FetchedModel.errorNote].
+     */
+    suspend fun probeModel(
+        config: DirectApiConfig,
+        apiKey: String = "",
+        modelId: String,
+    ): FetchedModel = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = modelId.trim()
+        val preferred = isPreferredModel(config.provider, cleanModel)
+        if (config.provider.requiresApiKey && cleanKey.isEmpty()) {
+            return@withContext FetchedModel(
+                id = cleanModel,
+                displayName = cleanModel,
+                status = ModelHealthStatus.INACTIVE,
+                isLatestPreferred = preferred,
+                errorNote = "Missing API key",
+            )
+        }
+        val baseUrl = config.resolvedBaseUrl()
+        validateEndpointUrl(baseUrl, requiresApiKey = config.provider.requiresApiKey)?.let { err ->
+            return@withContext FetchedModel(
+                id = cleanModel,
+                displayName = cleanModel,
+                status = ModelHealthStatus.INACTIVE,
+                isLatestPreferred = preferred,
+                errorNote = err,
+            )
+        }
+
+        val probeClient = okHttpClient.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val probeConfig = config.copy(model = cleanModel)
+        val startNs = System.nanoTime()
+        try {
+            val req = buildTurnRequest(
+                config = probeConfig,
+                apiKey = cleanKey,
+                systemPrompt = "Reply OK.",
+                userText = "OK",
+                jpegFrame = null,
+                maxOutputTokens = 4,
+            )
+            probeClient.newCall(req).execute().use { resp ->
+                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    FetchedModel(
+                        id = cleanModel,
+                        displayName = cleanModel,
+                        status = ModelHealthStatus.ACTIVE,
+                        pingMs = elapsedMs,
+                        isLatestPreferred = preferred,
+                    )
+                } else {
+                    FetchedModel(
+                        id = cleanModel,
+                        displayName = cleanModel,
+                        status = ModelHealthStatus.INACTIVE,
+                        pingMs = elapsedMs,
+                        isLatestPreferred = preferred,
+                        errorNote = extractSafeErrorMessage(resp.code, body, cleanKey),
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            FetchedModel(
+                id = cleanModel,
+                displayName = cleanModel,
+                status = ModelHealthStatus.INACTIVE,
+                pingMs = elapsedMs,
+                isLatestPreferred = preferred,
+                errorNote = sanitizeError(e.message ?: e.javaClass.simpleName, cleanKey),
+            )
+        }
+    }
+
+    /**
+     * Fetches the model list, probes the top [maxProbeCount] latest/preferred candidates concurrently
+     * (bounded to 4 in-flight probes), flags the fastest ACTIVE model, and keeps unprobed models as UNKNOWN.
+     */
+    suspend fun fetchAndProbeModels(
+        config: DirectApiConfig,
+        apiKey: String = "",
+        maxProbeCount: Int = 6,
+    ): ModelCatalogResult = coroutineScope {
+        val fetched = fetchModels(config, apiKey)
+        if (!fetched.ok || fetched.models.isEmpty()) return@coroutineScope fetched
+
+        val probeLimit = maxProbeCount.coerceIn(0, 12)
+        val candidates = fetched.models.take(probeLimit)
+        val semaphore = Semaphore(4)
+        val probedById = candidates.map { candidate ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit {
+                    val result = probeModel(config, apiKey, candidate.id)
+                    candidate.id to candidate.copy(
+                        status = result.status,
+                        pingMs = result.pingMs,
+                        errorNote = result.errorNote,
+                    )
+                }
+            }
+        }.awaitAll().toMap()
+
+        val originalRank = fetched.models.mapIndexed { idx, m -> m.id to idx }.toMap()
+        val merged = fetched.models.map { m -> probedById[m.id] ?: m }
+
+        val activeModels = merged.filter { it.status == ModelHealthStatus.ACTIVE }
+        val fastestActive = activeModels.minWithOrNull(
+            compareBy<FetchedModel> { it.pingMs ?: Long.MAX_VALUE }
+                .thenByDescending { it.isLatestPreferred }
+                .thenBy { originalRank[it.id] ?: Int.MAX_VALUE },
+        )
+
+        val flagged = merged.map { m ->
+            if (fastestActive != null && m.id == fastestActive.id) m.copy(isFastest = true) else m
+        }
+
+        val sorted = flagged.sortedWith(
+            compareBy<FetchedModel> {
+                when (it.status) {
+                    ModelHealthStatus.ACTIVE -> 0
+                    ModelHealthStatus.UNKNOWN -> 1
+                    ModelHealthStatus.INACTIVE -> 2
+                }
+            }
+                .thenBy { if (it.status == ModelHealthStatus.ACTIVE) (it.pingMs ?: Long.MAX_VALUE) else 0L }
+                .thenBy { originalRank[it.id] ?: Int.MAX_VALUE },
+        )
+
+        val inactiveCount = sorted.count { it.status == ModelHealthStatus.INACTIVE }
+        val bestModelId = fastestActive?.id
+            ?: sorted.firstOrNull { it.isLatestPreferred }?.id
+            ?: sorted.firstOrNull()?.id
+
+        val summary = buildString {
+            append("${sorted.size} models · ${activeModels.size} active")
+            if (inactiveCount > 0) append(" · $inactiveCount inactive")
+            if (fastestActive != null) {
+                append(" · Fastest: ${fastestActive.id} (${fastestActive.pingMs ?: 0} ms)")
+            } else if (bestModelId != null) {
+                append(" · Suggested: $bestModelId")
+            }
+        }
+
+        ModelCatalogResult(
+            ok = true,
+            models = sorted,
+            bestModelId = bestModelId,
+            message = summary,
+            fetchLatencyMs = fetched.fetchLatencyMs,
+            activeCount = activeModels.size,
+            inactiveCount = inactiveCount,
+        )
+    }
+
+    private fun buildModelsRequest(provider: DirectProvider, url: String, apiKey: String): Request {
+        val builder = Request.Builder().url(url).get()
+        when (provider) {
+            DirectProvider.GEMINI -> if (apiKey.isNotEmpty()) builder.header("x-goog-api-key", apiKey)
+            DirectProvider.ANTHROPIC -> {
+                if (apiKey.isNotEmpty()) builder.header("x-api-key", apiKey)
+                builder.header("anthropic-version", ANTHROPIC_VERSION)
+            }
+            DirectProvider.OPENAI,
+            DirectProvider.OPENROUTER,
+            DirectProvider.CUSTOM_OPENAI,
+            DirectProvider.LOCAL_OLLAMA,
+            DirectProvider.LOCAL_LLAMACPP,
+            -> {
+                if (apiKey.isNotEmpty()) builder.header("Authorization", "Bearer $apiKey")
+                if (provider == DirectProvider.OPENROUTER) {
+                    builder.header("X-Title", "Freefall Android")
+                }
+            }
+        }
+        return builder.build()
+    }
+
+    private fun fetchOllamaTagsFallback(baseUrl: String, apiKey: String, startNs: Long): ModelCatalogResult? {
+        return try {
+            val uri = URI(baseUrl)
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val tagsUrl = "${uri.scheme}://${uri.host}$portPart/api/tags"
+            val reqBuilder = Request.Builder().url(tagsUrl).get()
+            if (apiKey.isNotEmpty()) reqBuilder.header("Authorization", "Bearer $apiKey")
+            okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string().orEmpty()
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val parsed = parseOllamaTagsResponse(body)
+                val ranked = rankFetchedModels(DirectProvider.LOCAL_OLLAMA, parsed)
+                val best = ranked.firstOrNull { it.isLatestPreferred }?.id ?: ranked.firstOrNull()?.id
+                ModelCatalogResult(
+                    ok = true,
+                    models = ranked,
+                    bestModelId = best,
+                    message = "Fetched ${ranked.size} model(s) from Ollama (/api/tags) in ${elapsedMs} ms.",
+                    fetchLatencyMs = elapsedMs,
+                    activeCount = 0,
+                    inactiveCount = 0,
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseModelsResponse(provider: DirectProvider, body: String): List<FetchedModel> {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+        return when (provider) {
+            DirectProvider.GEMINI -> {
+                val modelsArr = root["models"]?.jsonArray ?: return emptyList()
+                modelsArr.mapNotNull { el ->
+                    val obj = el as? JsonObject ?: return@mapNotNull null
+                    val methods = obj["supportedGenerationMethods"]?.jsonArray
+                        ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                    if (methods != null && "generateContent" !in methods) return@mapNotNull null
+                    val rawName = obj["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                    val id = rawName.removePrefix("models/").trim()
+                    if (id.isEmpty()) return@mapNotNull null
+                    val display = obj["displayName"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: id
+                    val ctx = obj["inputTokenLimit"]?.jsonPrimitive?.content?.toLongOrNull()?.let { formatContextHint(it) }
+                    FetchedModel(
+                        id = id,
+                        displayName = display,
+                        isLatestPreferred = isPreferredModel(provider, id),
+                        contextHint = ctx,
+                    )
+                }.distinctBy { it.id }
+            }
+            else -> {
+                val dataArr = root["data"]?.jsonArray ?: return emptyList()
+                dataArr.mapNotNull { el ->
+                    val obj = el as? JsonObject ?: return@mapNotNull null
+                    val id = obj["id"]?.jsonPrimitive?.content?.trim().orEmpty()
+                    if (id.isEmpty()) return@mapNotNull null
+                    val display = obj["display_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: obj["name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: id
+                    val ctx = (obj["context_length"] ?: obj["context_window"])
+                        ?.let { (it as? JsonPrimitive)?.content?.toLongOrNull() }
+                        ?.let { formatContextHint(it) }
+                    FetchedModel(
+                        id = id,
+                        displayName = display,
+                        isLatestPreferred = isPreferredModel(provider, id),
+                        contextHint = ctx,
+                    )
+                }.distinctBy { it.id }
+            }
+        }
+    }
+
+    internal fun parseOllamaTagsResponse(body: String): List<FetchedModel> {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+        val arr = root["models"]?.jsonArray ?: return emptyList()
+        return arr.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val id = obj["name"]?.jsonPrimitive?.content?.trim()
+                ?: obj["model"]?.jsonPrimitive?.content?.trim()
+                ?: return@mapNotNull null
+            if (id.isEmpty()) return@mapNotNull null
+            FetchedModel(
+                id = id,
+                displayName = id,
+                isLatestPreferred = isPreferredModel(DirectProvider.LOCAL_OLLAMA, id),
+            )
+        }.distinctBy { it.id }
+    }
+
+    private fun rankFetchedModels(provider: DirectProvider, models: List<FetchedModel>): List<FetchedModel> {
+        val presetOrder = provider.presetModels.mapIndexed { idx, id -> id.lowercase() to idx }.toMap()
+        return models.sortedWith(
+            compareBy<FetchedModel> { modelPriorityBucket(provider, it.id) }
+                .thenBy { presetOrder[it.id.lowercase()] ?: Int.MAX_VALUE }
+                .thenByDescending { versionScore(it.id) }
+                .thenBy { it.id.lowercase() },
+        )
+    }
+
+    private fun modelPriorityBucket(provider: DirectProvider, id: String): Int {
+        val lower = id.lowercase()
+        val isNonChat = NON_CHAT_TOKENS.any { lower.contains(it) }
+        if (isNonChat) return 5
+        if (isPreferredModel(provider, id)) return 0
+        val isChat = when (provider) {
+            DirectProvider.GEMINI -> lower.contains("gemini") && (lower.contains("flash") || lower.contains("pro"))
+            DirectProvider.ANTHROPIC -> lower.contains("claude")
+            DirectProvider.OPENAI -> lower.startsWith("gpt-") || lower.startsWith("o3") || lower.startsWith("o4")
+            else -> lower.contains("flash") || lower.contains("mini") || lower.contains("chat") || lower.contains("instruct") || lower.contains("llama") || lower.contains("qwen") || lower.contains("gemma")
+        }
+        if (isChat) return 1
+        return 3
+    }
+
+    private fun isPreferredModel(provider: DirectProvider, id: String): Boolean {
+        val lower = id.lowercase()
+        if (NON_CHAT_TOKENS.any { lower.contains(it) }) return false
+        if (provider.presetModels.any { it.equals(id, ignoreCase = true) }) return true
+        return when (provider) {
+            DirectProvider.GEMINI ->
+                Regex("""gemini-(?:2\.5|2\.0|3)(?:\.\d+)?-(?:flash|pro)(?!.*(?:preview-tts|exp-image))""").containsMatchIn(lower)
+            DirectProvider.OPENAI ->
+                Regex("""^(?:gpt-4\.1|gpt-4o|gpt-5|o4-mini|o3)""").containsMatchIn(lower) && !lower.contains("audio") && !lower.contains("realtime")
+            DirectProvider.ANTHROPIC ->
+                Regex("""^claude-(?:sonnet-4|opus-4|3-7-sonnet|3-5-sonnet|3-5-haiku)""").containsMatchIn(lower)
+            else ->
+                lower.contains("2.5-flash") || lower.contains("gpt-4.1") || lower.contains("claude-sonnet-4") ||
+                    lower.contains("gemma3:1b") || lower.contains("qwen3:1.7b") || lower.contains("gemma4:e2b")
+        }
+    }
+
+    private fun versionScore(id: String): Double {
+        val m = Regex("""(\d+)(?:\.(\d+))?""").find(id) ?: return 0.0
+        val major = m.groupValues[1].toDoubleOrNull() ?: 0.0
+        val minor = m.groupValues[2].toDoubleOrNull() ?: 0.0
+        val flashBonus = if (id.contains("flash", ignoreCase = true) || id.contains("mini", ignoreCase = true)) 0.05 else 0.0
+        return major + (minor / 10.0) + flashBonus
+    }
+
+    private fun formatContextHint(tokens: Long): String = when {
+        tokens >= 1_000_000L -> "${tokens / 1_000_000L}M ctx"
+        tokens >= 1_000L -> "${tokens / 1_000L}k ctx"
+        else -> "$tokens ctx"
+    }
+
     companion object {
         const val ANTHROPIC_VERSION: String = "2023-06-01"
+
+        private val NON_CHAT_TOKENS = listOf(
+            "embedding", "embed", "tts", "imagen", "veo", "aqa", "whisper",
+            "moderation", "dall-e", "transcribe", "robotics", "babbage", "davinci",
+        )
 
         fun validateEndpointUrl(url: String, requiresApiKey: Boolean = true): String? {
             val trimmed = url.trim()

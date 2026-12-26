@@ -3,6 +3,8 @@ package dev.freefall.android.core
 import dev.freefall.android.direct.ConnectionMode
 import dev.freefall.android.direct.DirectApiConfig
 import dev.freefall.android.direct.DirectProvider
+import dev.freefall.android.offline.SttEngine
+import dev.freefall.android.offline.VoiceEngineConfig
 import dev.freefall.android.protocol.Mode
 import dev.freefall.android.protocol.Protocol
 
@@ -36,8 +38,20 @@ data class AgentSettings(
     val directModel: String = DirectProvider.GEMINI.defaultModel,
     /** Optional custom base URL when [directProvider] is [DirectProvider.CUSTOM_OPENAI] or a local server. */
     val directCustomBaseUrl: String = "",
+    /** Saved [dev.freefall.android.direct.CustomProviderProfile] ID when using a named custom provider. */
+    val customProviderId: String = "",
+    /** Saved [dev.freefall.android.direct.CustomProviderProfile] display name (e.g. Groq, DeepSeek). */
+    val customProviderName: String = "",
     /** Low-RAM mode sends compact AX element text only (skips JPEG screenshots) for 4–6 GB RAM phones. */
     val lowRamMode: Boolean = false,
+    /** Stage 1 Speech-to-Text engine (Android offline recognizer or loopback Whisper/Sherpa server). */
+    val sttEngine: SttEngine = SttEngine.ANDROID_OFFLINE,
+    /** Preferred BCP-47 speech language (e.g. `en-IN`, `hi-IN`, `en-US`, or `auto`). */
+    val sttLanguage: String = VoiceEngineConfig.DEFAULT_STT_LANGUAGE,
+    /** Loopback-only URL for local Whisper / Sherpa-ONNX transcription server. */
+    val sttServerUrl: String = VoiceEngineConfig.DEFAULT_STT_SERVER_URL,
+    /** Hands-free voice loop auto-restarts listening after completing each command. */
+    val continuousVoiceLoop: Boolean = false,
 ) {
     val normalizedTargetPackage: String?
         get() = privateAppPackage.trim().takeIf { it.isNotEmpty() }
@@ -52,6 +66,8 @@ data class AgentSettings(
         provider = directProvider,
         model = directModel.trim().ifEmpty { directProvider.defaultModel },
         customBaseUrl = directCustomBaseUrl.trim(),
+        customProviderId = customProviderId.trim(),
+        customProviderName = customProviderName.trim(),
     )
 
     fun sanitized(): AgentSettings = copy(
@@ -63,5 +79,9 @@ data class AgentSettings(
         privateAppPackage = privateAppPackage.trim(),
         directModel = directModel.trim().ifEmpty { directProvider.defaultModel },
         directCustomBaseUrl = directCustomBaseUrl.trim(),
+        customProviderId = customProviderId.trim(),
+        customProviderName = customProviderName.trim(),
+        sttLanguage = sttLanguage.trim().ifEmpty { VoiceEngineConfig.DEFAULT_STT_LANGUAGE },
+        sttServerUrl = sttServerUrl.trim().ifEmpty { VoiceEngineConfig.DEFAULT_STT_SERVER_URL },
     )
 }

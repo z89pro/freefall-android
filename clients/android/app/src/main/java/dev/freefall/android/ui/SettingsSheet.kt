@@ -114,7 +114,7 @@ fun SettingsSheet(
                         )
                         Text(
                             text = if (settings.connectionMode == ConnectionMode.DIRECT_API) {
-                                "${settings.directProvider.displayName} · ${settings.directModel}"
+                                "${settings.directConfig().displayLabel()} · ${settings.directModel}"
                             } else {
                                 "Host Brain · ${settings.brainUrl}"
                             },
@@ -262,6 +262,34 @@ fun SettingsSheet(
                             Text("Reset", color = palette.danger)
                         }
                     }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.card,
+                border = BorderStroke(1.dp, palette.line.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Credits & License",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.ink,
+                    )
+                    Text(
+                        text = "Built on Freefall by walidboulanouar · MIT License",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = palette.ink2,
+                    )
+                    Text(
+                        text = "https://github.com/walidboulanouar/freefall",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.accentText,
+                    )
                 }
             }
 

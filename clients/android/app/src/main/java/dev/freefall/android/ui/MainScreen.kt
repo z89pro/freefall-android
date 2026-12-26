@@ -32,23 +32,22 @@ import androidx.compose.material.icons.automirrored.rounded.ScreenShare
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -82,11 +81,17 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.freefall.android.core.AgentSettings
-import dev.freefall.android.creator.CreatorStudio
 import dev.freefall.android.direct.ConnectionMode
+import dev.freefall.android.direct.CustomProviderProfile
 import dev.freefall.android.direct.DirectApiConfig
 import dev.freefall.android.direct.DirectProvider
+import dev.freefall.android.direct.FetchedModel
 import dev.freefall.android.direct.KeyTestResult
+import dev.freefall.android.direct.ModelCatalogResult
+import dev.freefall.android.offline.HfDownloadProgress
+import dev.freefall.android.offline.HfModelFile
+import dev.freefall.android.offline.HfRepoListResult
+import dev.freefall.android.offline.LocalModelFile
 import dev.freefall.android.protocol.Mode
 import dev.freefall.android.session.ConnectionState
 import dev.freefall.android.session.FeedEntry
@@ -98,9 +103,7 @@ import dev.freefall.android.voice.VoiceInputState
 /** Top-level bottom navigation tabs. */
 enum class MainTab(val label: String, val icon: ImageVector) {
     AGENT("Agent", Icons.Rounded.SmartToy),
-    API_KEY("API Key", Icons.Rounded.Key),
-    CREATOR("Creator", Icons.Rounded.AutoFixHigh),
-    STYLES("Styles", Icons.Rounded.Palette),
+    SETUP("Setup", Icons.Rounded.Tune),
 }
 
 /** Readiness snapshot for the permissions checklist card. */
@@ -133,7 +136,11 @@ fun MainScreen(
     isScreenSharing: Boolean,
     acceptedRecipientsCount: Int,
     configuredProviders: Set<DirectProvider>,
-    creatorStudio: CreatorStudio,
+    customProfiles: List<CustomProviderProfile>,
+    configuredCustomProfileIds: Set<String>,
+    hasHfToken: Boolean,
+    localModelFiles: List<LocalModelFile>,
+    activeDownload: HfDownloadProgress?,
     onConnect: () -> Unit,
     onConnectWithSettings: (AgentSettings) -> Unit,
     onStartDemo: () -> Unit,
@@ -150,7 +157,18 @@ fun MainScreen(
     onSaveSettings: (AgentSettings) -> Unit,
     onSaveApiKey: (DirectProvider, String) -> Unit,
     onDeleteApiKey: (DirectProvider) -> Unit,
+    onSaveCustomProfile: (CustomProviderProfile, String?) -> Unit,
+    onDeleteCustomProfile: (String) -> Unit,
+    onDeleteCustomKey: (String) -> Unit,
     onTestConnection: suspend (DirectApiConfig, String) -> KeyTestResult,
+    onFetchModels: suspend (DirectApiConfig, String) -> ModelCatalogResult,
+    onProbeModel: suspend (DirectApiConfig, String, String) -> FetchedModel,
+    onSaveHfToken: (String) -> Unit,
+    onDeleteHfToken: () -> Unit,
+    onListHfFiles: suspend (String, String?) -> HfRepoListResult,
+    onDownloadHfFile: (HfModelFile, String?) -> Unit,
+    onCancelHfDownload: () -> Unit,
+    onDeleteLocalModel: (String) -> Unit,
     onRevokeConsent: () -> Unit,
 ) {
     val palette = FreefallColors.palette
@@ -166,14 +184,9 @@ fun MainScreen(
             onSave = onSaveSettings,
             onRequestOverlayPermission = onRequestOverlay,
             onRevokeConsent = onRevokeConsent,
-            onOpenApiKeyTab = { currentTab = MainTab.API_KEY },
+            onOpenApiKeyTab = { currentTab = MainTab.SETUP },
             onDismiss = { showSettings = false },
         )
-    }
-
-    val sendToAgentComposer: (String) -> Unit = { prefilled ->
-        draftText = prefilled
-        currentTab = MainTab.AGENT
     }
 
     Scaffold(
@@ -189,10 +202,7 @@ fun MainScreen(
                         selected = selected,
                         onClick = { currentTab = tab },
                         icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = tab.label,
-                            )
+                            Icon(imageVector = tab.icon, contentDescription = tab.label)
                         },
                         label = {
                             Text(
@@ -221,65 +231,64 @@ fun MainScreen(
                 .padding(bottom = innerPadding.calculateBottomPadding()),
         ) {
             when (currentTab) {
-                MainTab.AGENT -> {
-                    AgentTabContent(
-                        uiState = uiState,
-                        settings = settings,
-                        permissions = permissions,
-                        voiceState = voiceState,
-                        isScreenSharing = isScreenSharing,
-                        configuredProviders = configuredProviders,
-                        draftText = draftText,
-                        onDraftChange = { draftText = it },
-                        onOpenSettings = { showSettings = true },
-                        onOpenApiKeyTab = { currentTab = MainTab.API_KEY },
-                        onConnect = onConnect,
-                        onStartDemo = onStartDemo,
-                        onDisconnect = onDisconnect,
-                        onEmergencyStop = onEmergencyStop,
-                        onSelectMode = onSelectMode,
-                        onSendPrompt = onSendPrompt,
-                        onTogglePushToTalk = onTogglePushToTalk,
-                        onRequestScreenCapture = onRequestScreenCapture,
-                        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-                        onRequestMicrophone = onRequestMicrophone,
-                        onRequestNotifications = onRequestNotifications,
-                        onRequestOverlay = onRequestOverlay,
-                    )
-                }
+                MainTab.AGENT -> AgentTabContent(
+                    uiState = uiState,
+                    settings = settings,
+                    permissions = permissions,
+                    voiceState = voiceState,
+                    isScreenSharing = isScreenSharing,
+                    configuredProviders = configuredProviders,
+                    configuredCustomProfileIds = configuredCustomProfileIds,
+                    draftText = draftText,
+                    onDraftChange = { draftText = it },
+                    onOpenSettings = { showSettings = true },
+                    onOpenSetupTab = { currentTab = MainTab.SETUP },
+                    onConnect = onConnect,
+                    onStartDemo = onStartDemo,
+                    onDisconnect = onDisconnect,
+                    onEmergencyStop = onEmergencyStop,
+                    onSelectMode = onSelectMode,
+                    onSendPrompt = onSendPrompt,
+                    onTogglePushToTalk = onTogglePushToTalk,
+                    onRequestScreenCapture = onRequestScreenCapture,
+                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                    onRequestMicrophone = onRequestMicrophone,
+                    onRequestNotifications = onRequestNotifications,
+                    onRequestOverlay = onRequestOverlay,
+                )
 
-                MainTab.API_KEY -> {
-                    SetupScreen(
-                        settings = settings,
-                        configuredProviders = configuredProviders,
-                        onSaveSettings = onSaveSettings,
-                        onSaveApiKey = onSaveApiKey,
-                        onDeleteApiKey = onDeleteApiKey,
-                        onTestConnection = onTestConnection,
-                        onConnectNow = { updated ->
-                            onConnectWithSettings(updated)
-                            currentTab = MainTab.AGENT
-                        },
-                        onStartDemo = {
-                            onStartDemo()
-                            currentTab = MainTab.AGENT
-                        },
-                    )
-                }
-
-                MainTab.CREATOR -> {
-                    CreatorStudioScreen(
-                        studio = creatorStudio,
-                        onSendToAgent = sendToAgentComposer,
-                    )
-                }
-
-                MainTab.STYLES -> {
-                    StyleCatalogScreen(
-                        catalog = creatorStudio.styleCatalog,
-                        onSendToAgent = sendToAgentComposer,
-                    )
-                }
+                MainTab.SETUP -> SetupScreen(
+                    settings = settings,
+                    configuredProviders = configuredProviders,
+                    customProfiles = customProfiles,
+                    configuredCustomProfileIds = configuredCustomProfileIds,
+                    hasHfToken = hasHfToken,
+                    localModelFiles = localModelFiles,
+                    activeDownload = activeDownload,
+                    onSaveSettings = onSaveSettings,
+                    onSaveApiKey = onSaveApiKey,
+                    onDeleteApiKey = onDeleteApiKey,
+                    onSaveCustomProfile = onSaveCustomProfile,
+                    onDeleteCustomProfile = onDeleteCustomProfile,
+                    onDeleteCustomKey = onDeleteCustomKey,
+                    onTestConnection = onTestConnection,
+                    onFetchModels = onFetchModels,
+                    onProbeModel = onProbeModel,
+                    onSaveHfToken = onSaveHfToken,
+                    onDeleteHfToken = onDeleteHfToken,
+                    onListHfFiles = onListHfFiles,
+                    onDownloadHfFile = onDownloadHfFile,
+                    onCancelHfDownload = onCancelHfDownload,
+                    onDeleteLocalModel = onDeleteLocalModel,
+                    onConnectNow = { updated ->
+                        onConnectWithSettings(updated)
+                        currentTab = MainTab.AGENT
+                    },
+                    onStartDemo = {
+                        onStartDemo()
+                        currentTab = MainTab.AGENT
+                    },
+                )
             }
         }
     }
@@ -293,10 +302,11 @@ private fun AgentTabContent(
     voiceState: VoiceInputState,
     isScreenSharing: Boolean,
     configuredProviders: Set<DirectProvider>,
+    configuredCustomProfileIds: Set<String>,
     draftText: String,
     onDraftChange: (String) -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenApiKeyTab: () -> Unit,
+    onOpenSetupTab: () -> Unit,
     onConnect: () -> Unit,
     onStartDemo: () -> Unit,
     onDisconnect: () -> Unit,
@@ -320,11 +330,15 @@ private fun AgentTabContent(
         uiState.connectionState == ConnectionState.OFFLINE_DEMO ||
         isScreenSharing
 
-    val isDirectConfigured = settings.connectionMode == ConnectionMode.DIRECT_API &&
-        (!settings.directProvider.requiresApiKey || settings.directProvider in configuredProviders)
-    val isHostConfigured = settings.connectionMode == ConnectionMode.HOST_BRAIN &&
-        settings.brainUrl.isNotBlank()
-    val hasAnySetup = isDirectConfigured || isHostConfigured || configuredProviders.isNotEmpty()
+    val isDirectConfigured = settings.connectionMode == ConnectionMode.DIRECT_API && (
+        !settings.directProvider.requiresApiKey ||
+            (settings.directProvider == DirectProvider.CUSTOM_OPENAI &&
+                settings.customProviderId.isNotBlank() &&
+                settings.customProviderId in configuredCustomProfileIds) ||
+            settings.directProvider in configuredProviders
+        )
+    val isHostConfigured = settings.connectionMode == ConnectionMode.HOST_BRAIN && settings.brainUrl.isNotBlank()
+    val hasAnySetup = isDirectConfigured || isHostConfigured || configuredProviders.isNotEmpty() || configuredCustomProfileIds.isNotEmpty()
 
     LaunchedEffect(uiState.feed.size) {
         if (uiState.feed.isNotEmpty()) {
@@ -342,21 +356,21 @@ private fun AgentTabContent(
         )
     }
 
-    val activeEngineLabel = when {
+    val stage1Label = settings.sttEngine.label
+    val stage2Label = when {
         uiState.isOfflineDemo -> "Offline Demo"
-        settings.connectionMode == ConnectionMode.DIRECT_API && !settings.directProvider.requiresApiKey ->
-            "${settings.directProvider.displayName} · ${settings.directModel}"
-        settings.connectionMode == ConnectionMode.DIRECT_API && settings.directProvider in configuredProviders ->
-            "${settings.directProvider.displayName} · ${settings.directModel}"
-        settings.connectionMode == ConnectionMode.DIRECT_API ->
-            "Not set up · Add API Key"
+        settings.connectionMode == ConnectionMode.DIRECT_API -> {
+            val label = settings.directConfig().displayLabel()
+            if (isDirectConfigured) "$label · ${settings.directModel}" else "Add Key / Model"
+        }
         else -> "Host Brain"
     }
+    val pipelinePillText = "Mic ($stage1Label) → Instant + $stage2Label"
 
     val connectionBadgeText = when {
         uiState.isOfflineDemo -> "Offline Demo"
         uiState.connectionMode == ConnectionMode.DIRECT_API && uiState.directProvider.isLocal -> "Local Model"
-        uiState.connectionMode == ConnectionMode.DIRECT_API -> "Direct API"
+        uiState.connectionMode == ConnectionMode.DIRECT_API -> settings.directConfig().displayLabel()
         else -> "Host Brain"
     }
 
@@ -366,7 +380,7 @@ private fun AgentTabContent(
             .background(palette.surface)
             .imePadding(),
     ) {
-        // Sky gradient header band matching Freefall macOS identity
+        // Sky gradient header band
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -386,10 +400,7 @@ private fun AgentTabContent(
                             style = MaterialTheme.typography.headlineSmall,
                             color = if (palette.isDark) Color.White else palette.ink,
                         )
-                        StatusPill(
-                            uiState = uiState,
-                            isScreenSharing = isScreenSharing,
-                        )
+                        StatusPill(uiState = uiState, isScreenSharing = isScreenSharing)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (isActiveSession || voiceState.isListening) {
@@ -404,63 +415,42 @@ private fun AgentTabContent(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Stop,
-                                        contentDescription = "Stop",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp),
-                                    )
+                                    Icon(Icons.Rounded.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Stop",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = Color.White,
-                                    )
+                                    Text("Stop", style = MaterialTheme.typography.labelLarge, color = Color.White)
                                 }
                             }
                         }
                         IconButton(onClick = onOpenSettings) {
-                            Icon(
-                                imageVector = Icons.Rounded.Settings,
-                                contentDescription = "Settings",
-                                tint = if (palette.isDark) Color.White else palette.ink,
-                            )
+                            Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = if (palette.isDark) Color.White else palette.ink)
                         }
                     }
                 }
 
-                // Tappable active provider/model pill jumping straight to API Key tab
+                // Prominent 2-Stage Pipeline pill (tapping jumps to Setup)
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = palette.surface.copy(alpha = 0.84f),
+                    color = palette.surface.copy(alpha = 0.86f),
                     border = BorderStroke(1.dp, palette.ink.copy(alpha = 0.14f)),
-                    modifier = Modifier.clickable(onClick = onOpenApiKeyTab),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenSetupTab),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = null,
-                            tint = palette.accentText,
-                            modifier = Modifier.size(14.dp),
-                        )
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(15.dp))
                         Text(
-                            text = activeEngineLabel,
+                            text = pipelinePillText,
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.ink,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier.weight(1f),
                         )
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = "Open API Key tab",
-                            tint = palette.ink2,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = "Open Setup", tint = palette.ink2, modifier = Modifier.size(16.dp))
                     }
                 }
 
@@ -494,21 +484,13 @@ private fun AgentTabContent(
                                 )
                             }
                         }
-
                         else -> {
                             Button(
                                 onClick = onConnect,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.action,
-                                    contentColor = palette.actionText,
-                                ),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.action, contentColor = palette.actionText),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Link,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Connect", style = MaterialTheme.typography.labelLarge)
                             }
@@ -521,11 +503,7 @@ private fun AgentTabContent(
                                 ),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Offline Demo", style = MaterialTheme.typography.labelLarge)
                             }
@@ -535,7 +513,7 @@ private fun AgentTabContent(
             }
         }
 
-        // Main scrollable content area
+        // Scrollable content area
         LazyColumn(
             state = feedListState,
             modifier = Modifier
@@ -544,7 +522,6 @@ private fun AgentTabContent(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Friendly first-run welcome card when not connected and no key is configured
             if (!isActiveSession && (!hasAnySetup || (settings.connectionMode == ConnectionMode.DIRECT_API && !isDirectConfigured))) {
                 item {
                     Surface(
@@ -553,42 +530,29 @@ private fun AgentTabContent(
                         border = BorderStroke(1.dp, palette.action.copy(alpha = 0.35f)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Set up Freefall in 30 seconds", style = MaterialTheme.typography.titleMedium, color = palette.ink)
                             Text(
-                                text = "Set up Freefall in 30 seconds",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.ink,
-                            )
-                            Text(
-                                text = "Add a Gemini, OpenAI, Anthropic, or OpenRouter API key (or pick a low-RAM local model) — or test right now with Offline Demo.",
+                                "Add a Cloud API key, custom provider (Groq/DeepSeek), or tiny <500 MB offline model — or start right now with Offline Demo.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.ink2,
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
-                                    onClick = onOpenApiKeyTab,
+                                    onClick = onOpenSetupTab,
                                     modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.action,
-                                        contentColor = palette.actionText,
-                                    ),
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.action, contentColor = palette.actionText),
                                 ) {
-                                    Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Add API Key")
+                                    Text("Open Setup")
                                 }
                                 OutlinedButton(
                                     onClick = onStartDemo,
                                     modifier = Modifier.weight(1f),
                                     border = BorderStroke(1.dp, palette.line),
                                 ) {
-                                    Text("Try Offline Demo", color = palette.ink, maxLines = 1)
+                                    Text("Offline Demo", color = palette.ink, maxLines = 1)
                                 }
                             }
                         }
@@ -617,11 +581,7 @@ private fun AgentTabContent(
                     QUICK_COMMANDS.forEach { cmd ->
                         AssistChip(
                             onClick = {
-                                if (isActiveSession) {
-                                    onSendPrompt(cmd)
-                                } else {
-                                    onDraftChange(cmd)
-                                }
+                                if (isActiveSession) onSendPrompt(cmd) else onDraftChange(cmd)
                             },
                             label = { Text(cmd, style = MaterialTheme.typography.labelMedium) },
                         )
@@ -657,7 +617,7 @@ private fun AgentTabContent(
                 )
             }
 
-            // Active answer / task / target highlight card
+            // Active answer card
             if (!uiState.lastAnswer.isNullOrBlank() || !uiState.overlayHighlight.isNullOrBlank()) {
                 item {
                     AnswerCard(
@@ -671,33 +631,17 @@ private fun AgentTabContent(
             // Voice error banner
             if (!voiceState.errorMessage.isNullOrBlank()) {
                 item {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.dangerContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = palette.danger,
-                                modifier = Modifier.size(18.dp),
-                            )
+                    Surface(shape = RoundedCornerShape(12.dp), color = palette.dangerContainer, modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = palette.danger, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = voiceState.errorMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.danger,
-                            )
+                            Text(voiceState.errorMessage, style = MaterialTheme.typography.bodySmall, color = palette.danger)
                         }
                     }
                 }
             }
 
-            // Live activity feed header
+            // Feed header
             item {
                 Row(
                     modifier = Modifier
@@ -706,11 +650,7 @@ private fun AgentTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Activity",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = palette.ink2,
-                    )
+                    Text("Activity", style = MaterialTheme.typography.titleSmall, color = palette.ink2)
                     if (isActiveSession) {
                         Text(
                             text = uiState.brainUrl,
@@ -726,22 +666,11 @@ private fun AgentTabContent(
 
             if (uiState.feed.isEmpty()) {
                 item {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.card,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
+                    Surface(shape = RoundedCornerShape(14.dp), color = palette.card, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Voice-first & ready", style = MaterialTheme.typography.titleSmall, color = palette.ink)
                             Text(
-                                text = "Ready when you are",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = palette.ink,
-                            )
-                            Text(
-                                text = "Tap Offline Demo to test dry-run planning right away, or open the API Key tab to pick Gemini, OpenAI, Anthropic, OpenRouter, a local model, or a PC brain.",
+                                "Tap the big mic button below to speak a command, tap Offline Demo to test dry-run planning, or open Setup to pick a provider, custom server, or tiny offline model.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.ink2,
                             )
@@ -757,23 +686,15 @@ private fun AgentTabContent(
 
         // Partial speech transcript strip
         AnimatedVisibility(visible = voiceState.isListening || voiceState.partialTranscript.isNotBlank()) {
-            Surface(
-                color = palette.cardOn,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            Surface(color = palette.cardOn, modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(palette.action),
-                    )
+                    Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(palette.action))
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = voiceState.partialTranscript.ifBlank { "Listening… speak your request" },
+                        text = voiceState.partialTranscript.ifBlank { "Listening (${voiceState.languageTag})… speak your command" },
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.ink,
                         maxLines = 2,
@@ -783,7 +704,7 @@ private fun AgentTabContent(
             }
         }
 
-        // Composer bar (push-to-talk + text input + send)
+        // Voice-First Hero Button + compact text composer dock
         Surface(
             color = palette.surface,
             tonalElevation = 2.dp,
@@ -792,76 +713,111 @@ private fun AgentTabContent(
                 .fillMaxWidth()
                 .navigationBarsPadding(),
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                IconButton(
-                    onClick = onTogglePushToTalk,
+                // Big tactile Voice Command Hero button
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (voiceState.isListening) palette.action else palette.cardOn,
+                    border = BorderStroke(
+                        width = if (voiceState.isListening) 0.dp else 1.dp,
+                        color = palette.action.copy(alpha = 0.35f),
+                    ),
                     modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(if (voiceState.isListening) palette.action else palette.card),
+                        .fillMaxWidth()
+                        .clickable(onClick = onTogglePushToTalk),
                 ) {
-                    Icon(
-                        imageVector = if (voiceState.isListening) Icons.Rounded.StopCircle else Icons.Rounded.Mic,
-                        contentDescription = if (voiceState.isListening) "Stop listening" else "Push to talk",
-                        tint = if (voiceState.isListening) palette.actionText else palette.ink,
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (voiceState.isListening) Icons.Rounded.StopCircle else Icons.Rounded.Mic,
+                            contentDescription = if (voiceState.isListening) "Stop listening" else "Tap to speak",
+                            tint = if (voiceState.isListening) palette.actionText else palette.accentText,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (voiceState.isListening) "Listening… Tap to stop" else "Tap to Speak (${settings.sttLanguage})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (voiceState.isListening) palette.actionText else palette.accentText,
+                        )
+                        if (settings.continuousVoiceLoop) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (voiceState.isListening) Color.White.copy(alpha = 0.2f) else palette.ok.copy(alpha = 0.14f),
+                            ) {
+                                Text(
+                                    text = "Hands-Free Loop",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (voiceState.isListening) Color.White else palette.ok,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
                 }
 
-                OutlinedTextField(
-                    value = draftText,
-                    onValueChange = onDraftChange,
-                    placeholder = {
-                        Text(
-                            text = if (uiState.isOfflineDemo) "Try a dry-run or instant command…" else "Ask Freefall…",
-                            color = palette.ink2,
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = palette.action,
-                        unfocusedBorderColor = palette.line,
-                        focusedContainerColor = palette.card,
-                        unfocusedContainerColor = palette.card,
-                    ),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
+                // Compact text composer
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = draftText,
+                        onValueChange = onDraftChange,
+                        placeholder = {
+                            Text(
+                                text = if (uiState.isOfflineDemo) "Or type an offline command…" else "Or type a command…",
+                                color = palette.ink2,
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(24.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = palette.action,
+                            unfocusedBorderColor = palette.line,
+                            focusedContainerColor = palette.card,
+                            unfocusedContainerColor = palette.card,
+                        ),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (draftText.isNotBlank()) {
+                                    onSendPrompt(draftText)
+                                    onDraftChange("")
+                                }
+                            },
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = {
                             if (draftText.isNotBlank()) {
                                 onSendPrompt(draftText)
                                 onDraftChange("")
                             }
                         },
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-
-                IconButton(
-                    onClick = {
-                        if (draftText.isNotBlank()) {
-                            onSendPrompt(draftText)
-                            onDraftChange("")
-                        }
-                    },
-                    enabled = draftText.isNotBlank(),
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (draftText.isNotBlank()) palette.action else palette.card,
-                        ),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Send",
-                        tint = if (draftText.isNotBlank()) palette.actionText else palette.ink2,
-                    )
+                        enabled = draftText.isNotBlank(),
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(if (draftText.isNotBlank()) palette.action else palette.card),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "Send",
+                            tint = if (draftText.isNotBlank()) palette.actionText else palette.ink2,
+                        )
+                    }
                 }
             }
         }
@@ -890,38 +846,18 @@ private fun StatusHeroCard(
         border = BorderStroke(1.dp, palette.line.copy(alpha = 0.7f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(stateColor),
-                    )
-                    Text(
-                        text = uiState.statusLabel,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = palette.ink,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(stateColor))
+                    Text(uiState.statusLabel, style = MaterialTheme.typography.titleSmall, color = palette.ink)
                 }
-                Text(
-                    text = "${uiState.framesSent} frames",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.ink2,
-                )
+                Text("${uiState.framesSent} frames", style = MaterialTheme.typography.labelMedium, color = palette.ink2)
             }
-
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -930,15 +866,8 @@ private fun StatusHeroCard(
             ) {
                 HeroBadge(text = connectionBadge, color = palette.accentText)
                 HeroBadge(text = "Mode: ${uiState.mode.label}", color = palette.ink)
-                if (settings.lowRamMode) {
-                    HeroBadge(text = "Low-RAM AX", color = palette.ok)
-                }
-                if (settings.isPrivateMode) {
-                    HeroBadge(
-                        text = "Private: ${settings.normalizedTargetPackage}",
-                        color = palette.warn,
-                    )
-                }
+                if (settings.lowRamMode) HeroBadge(text = "Low-RAM AX", color = palette.ok)
+                if (settings.isPrivateMode) HeroBadge(text = "Private: ${settings.normalizedTargetPackage}", color = palette.warn)
             }
         }
     }
@@ -946,10 +875,7 @@ private fun StatusHeroCard(
 
 @Composable
 private fun HeroBadge(text: String, color: Color) {
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = color.copy(alpha = 0.12f),
-    ) {
+    Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = 0.12f)) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
@@ -962,29 +888,17 @@ private fun HeroBadge(text: String, color: Color) {
 }
 
 @Composable
-private fun StatusPill(
-    uiState: SessionUiState,
-    isScreenSharing: Boolean,
-) {
+private fun StatusPill(uiState: SessionUiState, isScreenSharing: Boolean) {
     val palette = FreefallColors.palette
     val dotColor = when (uiState.connectionState) {
         ConnectionState.CONNECTED -> if (isScreenSharing) palette.ok else palette.warn
         ConnectionState.OFFLINE_DEMO -> palette.warn
         ConnectionState.CONNECTING -> palette.action
-        ConnectionState.ERROR -> palette.danger
-        ConnectionState.STOPPED -> palette.danger
+        ConnectionState.ERROR, ConnectionState.STOPPED -> palette.danger
         ConnectionState.DISCONNECTED -> palette.ink2
     }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
         val sharingSuffix = if (isScreenSharing) " · Sharing screen" else ""
         Text(
             text = "${uiState.statusLabel}$sharingSuffix",
@@ -995,10 +909,7 @@ private fun StatusPill(
 }
 
 @Composable
-private fun ModeSelectorCard(
-    selectedMode: Mode,
-    onSelect: (Mode) -> Unit,
-) {
+private fun ModeSelectorCard(selectedMode: Mode, onSelect: (Mode) -> Unit) {
     val palette = FreefallColors.palette
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -1006,36 +917,22 @@ private fun ModeSelectorCard(
         border = BorderStroke(1.dp, palette.line.copy(alpha = 0.7f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Mode.entries.forEach { mode ->
                     val selected = mode == selectedMode
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = if (selected) palette.cardOn else palette.surface,
-                        border = BorderStroke(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) palette.action else palette.line,
-                        ),
+                        border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) palette.action else palette.line),
                         modifier = Modifier
                             .weight(1f)
                             .clickable { onSelect(mode) },
                     ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                        Box(modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp), contentAlignment = Alignment.Center) {
                             Text(
                                 text = mode.label,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                ),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
                                 color = if (selected) palette.accentText else palette.ink,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1086,13 +983,9 @@ private fun PermissionsCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column {
+                    Text("Permissions", style = MaterialTheme.typography.titleSmall, color = palette.ink)
                     Text(
-                        text = "Permissions",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = palette.ink,
-                    )
-                    Text(
-                        text = "${readiness.coreGrantedCount}/3 core ready",
+                        "${readiness.coreGrantedCount}/3 core ready",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (readiness.coreGrantedCount == 3) palette.ok else palette.ink2,
                     )
@@ -1103,54 +996,15 @@ private fun PermissionsCard(
                     tint = palette.ink2,
                 )
             }
-
             AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PermissionRow(
-                        icon = Icons.AutoMirrored.Rounded.ScreenShare,
-                        title = "Screen capture",
-                        subtitle = "Single-use MediaProjection grant",
-                        granted = readiness.screenCaptureReady,
-                        actionLabel = "Grant",
-                        onClick = onRequestScreenCapture,
-                    )
-                    PermissionRow(
-                        icon = Icons.Rounded.AccessibilityNew,
-                        title = "Accessibility service",
-                        subtitle = "Non-password UI reads & Background/Drive",
-                        granted = readiness.accessibilityReady,
-                        actionLabel = "Enable",
-                        onClick = onOpenAccessibilitySettings,
-                    )
-                    PermissionRow(
-                        icon = Icons.Rounded.Mic,
-                        title = "Microphone",
-                        subtitle = "Optional push-to-talk speech input",
-                        granted = readiness.microphoneReady,
-                        actionLabel = "Allow",
-                        onClick = onRequestMicrophone,
-                    )
+                Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PermissionRow(Icons.AutoMirrored.Rounded.ScreenShare, "Screen capture", "Single-use MediaProjection grant", readiness.screenCaptureReady, "Grant", onRequestScreenCapture)
+                    PermissionRow(Icons.Rounded.AccessibilityNew, "Accessibility service", "Non-password UI reads & Background/Drive", readiness.accessibilityReady, "Enable", onOpenAccessibilitySettings)
+                    PermissionRow(Icons.Rounded.Mic, "Microphone", "Optional voice-first command input", readiness.microphoneReady, "Allow", onRequestMicrophone)
                     if (readiness.notificationsRequired) {
-                        PermissionRow(
-                            icon = Icons.Rounded.Notifications,
-                            title = "Notifications",
-                            subtitle = "Keeps Stop button reachable (Android 13+)",
-                            granted = readiness.notificationsReady,
-                            actionLabel = "Allow",
-                            onClick = onRequestNotifications,
-                        )
+                        PermissionRow(Icons.Rounded.Notifications, "Notifications", "Keeps Stop button reachable (Android 13+)", readiness.notificationsReady, "Allow", onRequestNotifications)
                     }
-                    PermissionRow(
-                        icon = Icons.Rounded.Layers,
-                        title = "Floating pill overlay",
-                        subtitle = "Optional status & Stop button over apps",
-                        granted = readiness.overlayReady,
-                        actionLabel = "Allow",
-                        onClick = onRequestOverlay,
-                    )
+                    PermissionRow(Icons.Rounded.Layers, "Floating pill overlay", "Optional status & Stop button over apps", readiness.overlayReady, "Allow", onRequestOverlay)
                 }
             }
         }
@@ -1175,49 +1029,19 @@ private fun PermissionRow(
             .fillMaxWidth()
             .clickable(onClick = onClick),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (granted) palette.ok else palette.accentText,
-                modifier = Modifier.size(20.dp),
-            )
+        Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, contentDescription = null, tint = if (granted) palette.ok else palette.accentText, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = palette.ink,
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.ink2,
-                )
+                Text(title, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium), color = palette.ink)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.ink2)
             }
             if (granted) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Ready",
-                    tint = palette.ok,
-                    modifier = Modifier.size(20.dp),
-                )
+                Icon(Icons.Rounded.CheckCircle, contentDescription = "Ready", tint = palette.ok, modifier = Modifier.size(20.dp))
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = actionLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.accentText,
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.ChevronRight,
-                        contentDescription = null,
-                        tint = palette.accentText,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    Text(actionLabel, style = MaterialTheme.typography.labelMedium, color = palette.accentText)
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -1225,11 +1049,7 @@ private fun PermissionRow(
 }
 
 @Composable
-private fun AnswerCard(
-    taskTitle: String?,
-    answer: String?,
-    highlight: String?,
-) {
+private fun AnswerCard(taskTitle: String?, answer: String?, highlight: String?) {
     val palette = FreefallColors.palette
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -1237,17 +1057,9 @@ private fun AnswerCard(
         border = BorderStroke(1.dp, palette.action.copy(alpha = 0.35f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = palette.accentText,
-                    modifier = Modifier.size(16.dp),
-                )
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = taskTitle?.takeIf { it.isNotBlank() } ?: "Latest response",
@@ -1258,24 +1070,12 @@ private fun AnswerCard(
                 )
             }
             if (!highlight.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = palette.surface.copy(alpha = 0.85f),
-                ) {
-                    Text(
-                        text = highlight,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.ink,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
+                Surface(shape = RoundedCornerShape(8.dp), color = palette.surface.copy(alpha = 0.85f)) {
+                    Text(highlight, style = MaterialTheme.typography.labelSmall, color = palette.ink, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                 }
             }
             if (!answer.isNullOrBlank()) {
-                Text(
-                    text = answer,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.ink,
-                )
+                Text(answer, style = MaterialTheme.typography.bodyMedium, color = palette.ink)
             }
         }
     }
@@ -1299,29 +1099,15 @@ private fun FeedEntryRow(entry: FeedEntry) {
         border = BorderStroke(1.dp, palette.line.copy(alpha = if (entry.kind == FeedKind.SYSTEM) 0.35f else 0.7f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = accent,
-            )
-            Text(
-                text = entry.text,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (entry.kind == FeedKind.ERROR) palette.danger else palette.ink,
-            )
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold), color = accent)
+            Text(entry.text, style = MaterialTheme.typography.bodySmall, color = if (entry.kind == FeedKind.ERROR) palette.danger else palette.ink)
         }
     }
 }
 
 @Composable
-private fun DriveConsentDialog(
-    onAccept: () -> Unit,
-    onCancel: () -> Unit,
-) {
+private fun DriveConsentDialog(onAccept: () -> Unit, onCancel: () -> Unit) {
     val palette = FreefallColors.palette
     AlertDialog(
         onDismissRequest = onCancel,
@@ -1329,24 +1115,14 @@ private fun DriveConsentDialog(
         title = { Text("Enable Drive mode?", color = palette.ink) },
         text = {
             Text(
-                text = "Drive mode allows Freefall to dispatch touch gestures (taps and swipes) through Android Accessibility. You can stop immediately at any time using the Stop button or notification.",
+                "Drive mode allows Freefall to dispatch touch gestures (taps and swipes) through Android Accessibility. You can stop immediately at any time using the Stop button or notification.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.ink2,
             )
         },
-        dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("Keep current mode", color = palette.ink)
-            }
-        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Keep current mode", color = palette.ink) } },
         confirmButton = {
-            Button(
-                onClick = onAccept,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.action,
-                    contentColor = palette.actionText,
-                ),
-            ) {
+            Button(onClick = onAccept, colors = ButtonDefaults.buttonColors(containerColor = palette.action, contentColor = palette.actionText)) {
                 Text("Enable Drive")
             }
         },

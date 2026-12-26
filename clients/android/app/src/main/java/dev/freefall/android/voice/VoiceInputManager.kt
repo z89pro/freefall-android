@@ -20,6 +20,8 @@ import java.util.Locale
 data class VoiceInputState(
     val isAvailable: Boolean = false,
     val isListening: Boolean = false,
+    val isContinuousLoopActive: Boolean = false,
+    val languageTag: String = "en-IN",
     val partialTranscript: String = "",
     val finalTranscript: String = "",
     val rmsDb: Float = 0f,
@@ -27,8 +29,9 @@ data class VoiceInputState(
 )
 
 /**
- * Push-to-talk speech recognizer wrapper emitting partial and final transcripts.
- * All SpeechRecognizer interactions are marshaled onto the main thread.
+ * Push-to-talk and optional hands-free continuous loop speech recognizer wrapper
+ * emitting partial and final transcripts. All SpeechRecognizer interactions are
+ * marshaled onto the main thread.
  */
 class VoiceInputManager(context: Context) {
     private val appContext = context.applicationContext
@@ -37,6 +40,9 @@ class VoiceInputManager(context: Context) {
     private var recognizer: SpeechRecognizer? = null
     private var onFinalCallback: ((String) -> Unit)? = null
     private var isStopping = false
+    private var continuousLoopEnabled = false
+    private var currentLanguageTag = "en-IN"
+    private var restartRunnable: Runnable? = null
 
     private val _state = MutableStateFlow(
         VoiceInputState(isAvailable = SpeechRecognizer.isRecognitionAvailable(appContext))
@@ -54,23 +60,48 @@ class VoiceInputManager(context: Context) {
         _state.update { it.copy(isAvailable = available) }
     }
 
-    fun startListening(onFinalTranscript: (String) -> Unit) {
+    fun configure(languageTag: String, continuousLoop: Boolean) {
+        currentLanguageTag = languageTag.trim().ifEmpty { "en-IN" }
+        continuousLoopEnabled = continuousLoop
+        _state.update {
+            it.copy(
+                languageTag = currentLanguageTag,
+                isContinuousLoopActive = continuousLoop && (it.isListening || onFinalCallback != null),
+            )
+        }
+        if (!continuousLoop) {
+            clearScheduledRestart()
+        }
+    }
+
+    fun startListening(
+        languageTag: String = currentLanguageTag,
+        continuousLoop: Boolean = continuousLoopEnabled,
+        onFinalTranscript: (String) -> Unit,
+    ) {
+        currentLanguageTag = languageTag.trim().ifEmpty { "en-IN" }
+        continuousLoopEnabled = continuousLoop
         onFinalCallback = onFinalTranscript
         runOnMain {
+            clearScheduledRestart()
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                onFinalCallback = null
                 _state.update {
                     it.copy(
                         isAvailable = false,
                         isListening = false,
+                        isContinuousLoopActive = false,
                         errorMessage = "Speech recognition is not available on this device.",
                     )
                 }
                 return@runOnMain
             }
             if (!hasRecordAudioPermission()) {
+                onFinalCallback = null
                 _state.update {
                     it.copy(
                         isListening = false,
+                        isContinuousLoopActive = false,
                         errorMessage = "Microphone permission is required for push-to-talk.",
                     )
                 }
@@ -78,53 +109,94 @@ class VoiceInputManager(context: Context) {
             }
 
             isStopping = false
-            val sr = ensureRecognizer() ?: return@runOnMain
-            try {
-                sr.cancel()
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(
-                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-                    )
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            startRecognizerOnce()
+        }
+    }
+
+    private fun startRecognizerOnce() {
+        val sr = ensureRecognizer() ?: return
+        try {
+            sr.cancel()
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                )
+                if (currentLanguageTag.equals("auto", ignoreCase = true)) {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                } else {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguageTag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, currentLanguageTag)
                 }
-                _state.update {
-                    it.copy(
-                        isAvailable = true,
-                        isListening = true,
-                        partialTranscript = "",
-                        errorMessage = null,
-                    )
-                }
-                sr.startListening(intent)
-            } catch (e: Exception) {
-                _state.update {
-                    it.copy(
-                        isListening = false,
-                        errorMessage = e.message ?: "Unable to start speech recognition.",
-                    )
-                }
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            _state.update {
+                it.copy(
+                    isAvailable = true,
+                    isListening = true,
+                    isContinuousLoopActive = continuousLoopEnabled,
+                    languageTag = currentLanguageTag,
+                    partialTranscript = "",
+                    errorMessage = null,
+                )
+            }
+            sr.startListening(intent)
+        } catch (e: Exception) {
+            _state.update {
+                it.copy(
+                    isListening = false,
+                    isContinuousLoopActive = false,
+                    errorMessage = e.message ?: "Unable to start speech recognition.",
+                )
             }
         }
     }
 
+    private fun scheduleLoopRestart(delayMs: Long = 350L) {
+        clearScheduledRestart()
+        if (isStopping || !continuousLoopEnabled || onFinalCallback == null || !hasRecordAudioPermission()) {
+            return
+        }
+        val runnable = Runnable {
+            if (!isStopping && continuousLoopEnabled && onFinalCallback != null) {
+                startRecognizerOnce()
+            }
+        }
+        restartRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun clearScheduledRestart() {
+        restartRunnable?.let { mainHandler.removeCallbacks(it) }
+        restartRunnable = null
+    }
+
     fun stopListening() {
         isStopping = true
+        continuousLoopEnabled = false
+        clearScheduledRestart()
+        onFinalCallback = null
         runOnMain {
             try {
                 recognizer?.stopListening()
             } catch (_: Exception) {
                 // Ignore recognizer state errors when tearing down.
             }
-            _state.update { it.copy(isListening = false, rmsDb = 0f) }
+            _state.update {
+                it.copy(
+                    isListening = false,
+                    isContinuousLoopActive = false,
+                    rmsDb = 0f,
+                )
+            }
         }
     }
 
     fun cancel() {
         isStopping = true
+        clearScheduledRestart()
         onFinalCallback = null
         runOnMain {
             try {
@@ -135,6 +207,7 @@ class VoiceInputManager(context: Context) {
             _state.update {
                 it.copy(
                     isListening = false,
+                    isContinuousLoopActive = false,
                     partialTranscript = "",
                     rmsDb = 0f,
                     errorMessage = null,
@@ -149,6 +222,8 @@ class VoiceInputManager(context: Context) {
 
     fun release() {
         isStopping = true
+        continuousLoopEnabled = false
+        clearScheduledRestart()
         onFinalCallback = null
         runOnMain {
             try {
@@ -157,7 +232,14 @@ class VoiceInputManager(context: Context) {
                 // Best-effort cleanup.
             }
             recognizer = null
-            _state.update { it.copy(isListening = false, partialTranscript = "", rmsDb = 0f) }
+            _state.update {
+                it.copy(
+                    isListening = false,
+                    isContinuousLoopActive = false,
+                    partialTranscript = "",
+                    rmsDb = 0f,
+                )
+            }
         }
     }
 
@@ -173,6 +255,7 @@ class VoiceInputManager(context: Context) {
                 it.copy(
                     isAvailable = false,
                     isListening = false,
+                    isContinuousLoopActive = false,
                     errorMessage = e.message ?: "Could not create SpeechRecognizer.",
                 )
             }
@@ -200,12 +283,26 @@ class VoiceInputManager(context: Context) {
         }
 
         override fun onError(error: Int) {
+            val transientSilence = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+            if (!isStopping && continuousLoopEnabled && onFinalCallback != null && transientSilence) {
+                _state.update { it.copy(isListening = false, rmsDb = 0f, errorMessage = null) }
+                scheduleLoopRestart(450L)
+                return
+            }
+
             val suppressed = isStopping &&
                 (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_NO_MATCH)
             val message = if (suppressed) null else errorMessageFor(error)
+            val shouldStopLoop = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                error == SpeechRecognizer.ERROR_AUDIO
+            if (shouldStopLoop) {
+                onFinalCallback = null
+            }
             _state.update {
                 it.copy(
                     isListening = false,
+                    isContinuousLoopActive = !isStopping && continuousLoopEnabled && !shouldStopLoop && onFinalCallback != null,
                     rmsDb = 0f,
                     errorMessage = message,
                 )
@@ -220,11 +317,15 @@ class VoiceInputManager(context: Context) {
                 ?.trim()
                 .orEmpty()
             val callback = onFinalCallback
-            onFinalCallback = null
+            val keepLooping = !isStopping && continuousLoopEnabled && callback != null
+            if (!keepLooping) {
+                onFinalCallback = null
+            }
             isStopping = false
             _state.update {
                 it.copy(
                     isListening = false,
+                    isContinuousLoopActive = keepLooping,
                     partialTranscript = "",
                     finalTranscript = transcript,
                     rmsDb = 0f,
@@ -233,6 +334,9 @@ class VoiceInputManager(context: Context) {
             }
             if (transcript.isNotEmpty()) {
                 callback?.invoke(transcript)
+            }
+            if (keepLooping) {
+                scheduleLoopRestart(450L)
             }
         }
 

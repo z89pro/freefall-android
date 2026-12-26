@@ -8,6 +8,36 @@ enum class ConnectionMode(val label: String) {
     DIRECT_API("Direct API"),
 }
 
+/** Health probe status for a model returned by a provider's `/models` endpoint. */
+enum class ModelHealthStatus {
+    ACTIVE,
+    INACTIVE,
+    UNKNOWN,
+}
+
+/** One model entry returned by [DirectProviderClient.fetchModels] / [DirectProviderClient.probeModel]. */
+data class FetchedModel(
+    val id: String,
+    val displayName: String,
+    val status: ModelHealthStatus = ModelHealthStatus.UNKNOWN,
+    val pingMs: Long? = null,
+    val isLatestPreferred: Boolean = false,
+    val isFastest: Boolean = false,
+    val errorNote: String? = null,
+    val contextHint: String? = null,
+)
+
+/** Result of listing and optionally probing models for a provider. */
+data class ModelCatalogResult(
+    val ok: Boolean,
+    val models: List<FetchedModel>,
+    val bestModelId: String?,
+    val message: String,
+    val fetchLatencyMs: Long,
+    val activeCount: Int,
+    val inactiveCount: Int,
+)
+
 /** Supported direct HTTPS cloud providers and local loopback OpenAI-compatible servers (no vendor SDKs). */
 enum class DirectProvider(
     val displayName: String,
@@ -68,8 +98,8 @@ enum class DirectProvider(
     ),
     LOCAL_OLLAMA(
         displayName = "Local Ollama",
-        defaultModel = "gemma3:1b",
-        presetModels = listOf("gemma3:1b", "qwen3:1.7b", "smollm2:1.7b", "gemma4:e2b", "llama3.2:3b", "phi4-mini"),
+        defaultModel = "qwen3:0.6b",
+        presetModels = listOf("qwen3:0.6b", "gemma3:270m", "qwen2.5:0.5b", "lfm2:350m", "gemma3:1b", "qwen3:1.7b", "gemma4:e2b"),
         defaultBaseUrl = "http://127.0.0.1:11434/v1",
         defaultHost = "127.0.0.1",
         keyHeaderName = "Authorization",
@@ -80,8 +110,8 @@ enum class DirectProvider(
     ),
     LOCAL_LLAMACPP(
         displayName = "Local llama.cpp / PocketPal",
-        defaultModel = "qwen3:1.7b",
-        presetModels = listOf("qwen3:1.7b", "gemma3:1b", "smollm2:1.7b", "gemma4:e2b", "llama3.2:3b", "phi4-mini"),
+        defaultModel = "qwen3:0.6b",
+        presetModels = listOf("qwen3:0.6b", "gemma3:270m", "qwen2.5:0.5b", "lfm2:350m", "gemma3:1b", "qwen3:1.7b", "gemma4:e2b"),
         defaultBaseUrl = "http://127.0.0.1:8080/v1",
         defaultHost = "127.0.0.1",
         keyHeaderName = "Authorization",
@@ -97,6 +127,8 @@ data class DirectApiConfig(
     val provider: DirectProvider = DirectProvider.GEMINI,
     val model: String = provider.defaultModel,
     val customBaseUrl: String = "",
+    val customProviderId: String = "",
+    val customProviderName: String = "",
 ) {
     fun resolvedBaseUrl(): String {
         val usesCustom = (provider == DirectProvider.CUSTOM_OPENAI || provider.isLocal) && customBaseUrl.isNotBlank()
@@ -109,13 +141,22 @@ data class DirectApiConfig(
     fun endpointHost(): String =
         RecipientDisclosure.extractHost(resolvedBaseUrl()).ifEmpty { provider.defaultHost }
 
+    /** User-visible label honoring custom provider names. */
+    fun displayLabel(): String =
+        if (provider == DirectProvider.CUSTOM_OPENAI && customProviderName.isNotBlank()) {
+            customProviderName.trim()
+        } else {
+            provider.displayName
+        }
+
     /** Human-readable recipient string shown in [dev.freefall.android.ui.ConsentDisclosureDialog]. */
     fun disclosureRecipient(): String {
         val host = endpointHost()
+        val label = displayLabel()
         return if (provider.isLocal && RecipientDisclosure.isLoopback(host)) {
-            "${provider.displayName} on this device ($host)"
+            "$label on this device ($host)"
         } else {
-            "${provider.displayName} ($host)"
+            "$label ($host)"
         }
     }
 }

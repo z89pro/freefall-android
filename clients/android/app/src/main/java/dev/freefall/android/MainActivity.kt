@@ -28,13 +28,25 @@ import dev.freefall.android.capture.ScreenCaptureService
 import dev.freefall.android.core.AgentSettings
 import dev.freefall.android.core.ConsentPersistence
 import dev.freefall.android.core.ConsentStore
-import dev.freefall.android.creator.CreatorStudio
 import dev.freefall.android.direct.AndroidKeystoreApiKeyStore
+import dev.freefall.android.direct.ApiKeyStore
 import dev.freefall.android.direct.ConnectionMode
+import dev.freefall.android.direct.CustomProviderJson
+import dev.freefall.android.direct.CustomProviderProfile
 import dev.freefall.android.direct.DirectApiConfig
 import dev.freefall.android.direct.DirectProvider
 import dev.freefall.android.direct.DirectProviderClient
+import dev.freefall.android.direct.FetchedModel
 import dev.freefall.android.direct.KeyTestResult
+import dev.freefall.android.direct.ModelCatalogResult
+import dev.freefall.android.offline.HfDownloadProgress
+import dev.freefall.android.offline.HfDownloadStatus
+import dev.freefall.android.offline.HfModelDownloader
+import dev.freefall.android.offline.HfModelFile
+import dev.freefall.android.offline.HfRepoListResult
+import dev.freefall.android.offline.LocalModelFile
+import dev.freefall.android.offline.SttEngine
+import dev.freefall.android.offline.VoiceEngineConfig
 import dev.freefall.android.overlay.CompanionOverlayService
 import dev.freefall.android.overlay.OverlayPillState
 import dev.freefall.android.protocol.Mode
@@ -49,22 +61,25 @@ import dev.freefall.android.ui.theme.FreefallTheme
 import dev.freefall.android.voice.SpokenReplyManager
 import dev.freefall.android.voice.VoiceInputManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Single-activity host for the Freefall Android client.
  * Wires runtime permissions, MediaProjection foreground capture, AccessibilityService bridge,
- * push-to-talk speech input, opt-in spoken replies, optional floating overlay,
- * Android Keystore API key storage, direct HTTPS / local model client, offline Creator Studio,
- * and session client.
+ * voice-first speech input (language + continuous loop), opt-in spoken replies, optional overlay,
+ * Android Keystore API key slots (including named Custom Providers and optional HF token),
+ * auto model fetch/ping client, Hugging Face model downloader, and session client.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var consentStore: ConsentStore
     private lateinit var apiKeyStore: AndroidKeystoreApiKeyStore
     private lateinit var directProviderClient: DirectProviderClient
-    private lateinit var creatorStudio: CreatorStudio
+    private lateinit var hfDownloader: HfModelDownloader
+    private lateinit var modelsDir: File
     private lateinit var accessibilityBridge: AccessibilityBridge
     private lateinit var captureBackend: MediaProjectionCaptureBackend
     private lateinit var sessionClient: FreefallSessionClient
@@ -75,6 +90,12 @@ class MainActivity : ComponentActivity() {
     private var permissions by mutableStateOf(PermissionReadiness())
     private var acceptedRecipientsCount by mutableStateOf(0)
     private var configuredProviders by mutableStateOf<Set<DirectProvider>>(emptySet())
+    private var customProfiles by mutableStateOf<List<CustomProviderProfile>>(emptyList())
+    private var configuredCustomProfileIds by mutableStateOf<Set<String>>(emptySet())
+    private var hasHfToken by mutableStateOf(false)
+    private var localModelFiles by mutableStateOf<List<LocalModelFile>>(emptyList())
+    private var activeDownload by mutableStateOf<HfDownloadProgress?>(null)
+    private var downloadJob: Job? = null
     private var pendingVoiceStart = false
 
     private val mediaProjectionLauncher = registerForActivityResult(
@@ -89,7 +110,7 @@ class MainActivity : ComponentActivity() {
             if (ui.connectionState == ConnectionState.CONNECTED &&
                 ui.consentGranted &&
                 !ui.isOfflineDemo &&
-                !settings.lowRamMode
+                (ui.connectionMode == ConnectionMode.HOST_BRAIN || !settings.lowRamMode)
             ) {
                 startCaptureIfPermitted()
             }
@@ -120,14 +141,20 @@ class MainActivity : ComponentActivity() {
 
         consentStore = ConsentStore(SharedPreferencesConsentPersistence(this))
         apiKeyStore = AndroidKeystoreApiKeyStore(this)
-        directProviderClient = DirectProviderClient(FreefallSessionClient.defaultOkHttpClient())
-        creatorStudio = CreatorStudio.fromAssets(this)
+        val okHttp = FreefallSessionClient.defaultOkHttpClient()
+        directProviderClient = DirectProviderClient(okHttp)
+        hfDownloader = HfModelDownloader(okHttp)
+        modelsDir = File(filesDir, "models").apply { mkdirs() }
 
         settings = loadSettings()
+        customProfiles = loadCustomProfiles()
         acceptedRecipientsCount = consentStore.acceptedRecipients()?.size ?: 0
-        configuredProviders = apiKeyStore.configuredProviders()
+        refreshKeyStates()
+        refreshLocalModels()
 
-        voiceInput = VoiceInputManager(this)
+        voiceInput = VoiceInputManager(this).apply {
+            configure(settings.sttLanguage, settings.continuousVoiceLoop)
+        }
         spokenReply = SpokenReplyManager(this).apply {
             setEnabled(settings.voiceOutputEnabled)
         }
@@ -220,7 +247,11 @@ class MainActivity : ComponentActivity() {
                     isScreenSharing = captureRunning,
                     acceptedRecipientsCount = acceptedRecipientsCount,
                     configuredProviders = configuredProviders,
-                    creatorStudio = creatorStudio,
+                    customProfiles = customProfiles,
+                    configuredCustomProfileIds = configuredCustomProfileIds,
+                    hasHfToken = hasHfToken,
+                    localModelFiles = localModelFiles,
+                    activeDownload = activeDownload,
                     onConnect = { connectSession(settings) },
                     onConnectWithSettings = { updated ->
                         applySettings(updated)
@@ -255,14 +286,74 @@ class MainActivity : ComponentActivity() {
                     },
                     onSaveApiKey = { provider, key ->
                         apiKeyStore.saveKey(provider, key)
-                        configuredProviders = apiKeyStore.configuredProviders()
+                        refreshKeyStates()
                     },
                     onDeleteApiKey = { provider ->
                         apiKeyStore.deleteKey(provider)
-                        configuredProviders = apiKeyStore.configuredProviders()
+                        refreshKeyStates()
+                    },
+                    onSaveCustomProfile = { profile, newKey ->
+                        if (!newKey.isNullOrBlank()) {
+                            apiKeyStore.saveKeyForId(ApiKeyStore.customKeySlot(profile.id), newKey)
+                        }
+                        val next = customProfiles.filterNot { it.id == profile.id } + profile
+                        customProfiles = next
+                        saveCustomProfiles(next)
+                        refreshKeyStates()
+                    },
+                    onDeleteCustomProfile = { profileId ->
+                        apiKeyStore.deleteKeyForId(ApiKeyStore.customKeySlot(profileId))
+                        val next = customProfiles.filterNot { it.id == profileId }
+                        customProfiles = next
+                        saveCustomProfiles(next)
+                        if (settings.customProviderId == profileId) {
+                            applySettings(
+                                settings.copy(
+                                    directProvider = DirectProvider.GEMINI,
+                                    directModel = DirectProvider.GEMINI.defaultModel,
+                                    directCustomBaseUrl = "",
+                                    customProviderId = "",
+                                    customProviderName = "",
+                                ),
+                            )
+                        }
+                        refreshKeyStates()
+                    },
+                    onDeleteCustomKey = { profileId ->
+                        apiKeyStore.deleteKeyForId(ApiKeyStore.customKeySlot(profileId))
+                        refreshKeyStates()
                     },
                     onTestConnection = { config, keyOverride ->
-                        testDirectConnection(config, keyOverride)
+                        directProviderClient.testKey(config, resolveKeyForConfig(config, keyOverride))
+                    },
+                    onFetchModels = { config, keyOverride ->
+                        directProviderClient.fetchAndProbeModels(config, resolveKeyForConfig(config, keyOverride))
+                    },
+                    onProbeModel = { config, keyOverride, modelId ->
+                        directProviderClient.probeModel(config, resolveKeyForConfig(config, keyOverride), modelId)
+                    },
+                    onSaveHfToken = { token ->
+                        apiKeyStore.saveKeyForId(HF_TOKEN_SLOT, token)
+                        refreshKeyStates()
+                    },
+                    onDeleteHfToken = {
+                        apiKeyStore.deleteKeyForId(HF_TOKEN_SLOT)
+                        refreshKeyStates()
+                    },
+                    onListHfFiles = { url, tokenOverride ->
+                        val tok = tokenOverride?.takeIf { it.isNotBlank() } ?: apiKeyStore.getKeyForId(HF_TOKEN_SLOT)
+                        hfDownloader.listRepoModelFiles(url, tok)
+                    },
+                    onDownloadHfFile = { file, tokenOverride ->
+                        startHfDownload(file, tokenOverride)
+                    },
+                    onCancelHfDownload = {
+                        downloadJob?.cancel()
+                        downloadJob = null
+                    },
+                    onDeleteLocalModel = { fileName ->
+                        HfModelDownloader.deleteLocalModel(modelsDir, fileName)
+                        refreshLocalModels()
                     },
                     onRevokeConsent = {
                         consentStore.revokeAll()
@@ -309,11 +400,21 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         sessionClient.setInteractiveUi(true)
         refreshPermissions()
-        configuredProviders = apiKeyStore.configuredProviders()
+        refreshKeyStates()
+        refreshLocalModels()
         voiceInput.refreshAvailability()
     }
 
+    override fun onPause() {
+        // Always stop continuous mic loop when leaving the foreground app.
+        if (voiceInput.state.value.isContinuousLoopActive) {
+            voiceInput.cancel()
+        }
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        downloadJob?.cancel()
         sessionClient.setInteractiveUi(false)
         ScreenCaptureService.onStopRequested = null
         CompanionOverlayService.onStopRequested = null
@@ -328,13 +429,40 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private suspend fun testDirectConnection(config: DirectApiConfig, keyOverride: String): KeyTestResult {
-        val key = if (config.provider.requiresApiKey) {
-            keyOverride.trim().ifEmpty { apiKeyStore.getKey(config.provider).orEmpty() }
-        } else {
-            ""
+    private fun resolveKeyForConfig(config: DirectApiConfig, keyOverride: String): String {
+        if (!config.provider.requiresApiKey) return ""
+        val trimmedOverride = keyOverride.trim()
+        if (trimmedOverride.isNotEmpty()) return trimmedOverride
+        if (config.provider == DirectProvider.CUSTOM_OPENAI && config.customProviderId.isNotBlank()) {
+            return apiKeyStore.getKeyForId(ApiKeyStore.customKeySlot(config.customProviderId)).orEmpty()
         }
-        return directProviderClient.testKey(config, key)
+        return apiKeyStore.getKey(config.provider).orEmpty()
+    }
+
+    private fun startHfDownload(file: HfModelFile, tokenOverride: String?) {
+        downloadJob?.cancel()
+        val tok = tokenOverride?.takeIf { it.isNotBlank() } ?: apiKeyStore.getKeyForId(HF_TOKEN_SLOT)
+        downloadJob = lifecycleScope.launch {
+            hfDownloader.downloadFile(file.downloadUrl, modelsDir, file.fileName, tok).collect { progress ->
+                activeDownload = progress
+                if (progress.status == HfDownloadStatus.COMPLETED) {
+                    refreshLocalModels()
+                }
+            }
+        }
+    }
+
+    private fun refreshKeyStates() {
+        configuredProviders = apiKeyStore.configuredProviders()
+        configuredCustomProfileIds = customProfiles
+            .filter { apiKeyStore.hasKeyForId(ApiKeyStore.customKeySlot(it.id)) }
+            .map { it.id }
+            .toSet()
+        hasHfToken = apiKeyStore.hasKeyForId(HF_TOKEN_SLOT)
+    }
+
+    private fun refreshLocalModels() {
+        localModelFiles = HfModelDownloader.listLocalModels(modelsDir)
     }
 
     private fun connectSession(targetSettings: AgentSettings) {
@@ -362,7 +490,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun togglePushToTalk() {
-        if (voiceInput.state.value.isListening) {
+        if (voiceInput.state.value.isListening || voiceInput.state.value.isContinuousLoopActive) {
             voiceInput.stopListening()
             return
         }
@@ -375,7 +503,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun beginPushToTalk() {
-        voiceInput.startListening { transcript ->
+        voiceInput.startListening(
+            languageTag = settings.sttLanguage,
+            continuousLoop = settings.continuousVoiceLoop,
+        ) { transcript ->
             if (transcript.isNotBlank()) {
                 sessionClient.sendText(transcript, spoken = true)
             }
@@ -473,7 +604,21 @@ class MainActivity : ComponentActivity() {
         val sanitized = updated.sanitized()
         settings = sanitized
         spokenReply.setEnabled(sanitized.voiceOutputEnabled)
+        voiceInput.configure(sanitized.sttLanguage, sanitized.continuousVoiceLoop)
         saveSettings(sanitized)
+    }
+
+    private fun loadCustomProfiles(): List<CustomProviderProfile> {
+        val raw = getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .getString(KEY_CUSTOM_PROFILES, null)
+        return CustomProviderJson.decodeProfiles(raw)
+    }
+
+    private fun saveCustomProfiles(profiles: List<CustomProviderProfile>) {
+        getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_PROFILES, CustomProviderJson.encodeProfiles(profiles))
+            .apply()
     }
 
     private fun loadSettings(): AgentSettings {
@@ -487,6 +632,9 @@ class MainActivity : ComponentActivity() {
         val savedProvider = prefs.getString(KEY_DIRECT_PROVIDER, DirectProvider.GEMINI.name)
             ?.let { runCatching { DirectProvider.valueOf(it) }.getOrNull() }
             ?: DirectProvider.GEMINI
+        val savedStt = prefs.getString(KEY_STT_ENGINE, SttEngine.ANDROID_OFFLINE.name)
+            ?.let { runCatching { SttEngine.valueOf(it) }.getOrNull() }
+            ?: SttEngine.ANDROID_OFFLINE
         return AgentSettings(
             brainUrl = prefs.getString(KEY_BRAIN_URL, Protocol.DEFAULT_URL) ?: Protocol.DEFAULT_URL,
             mode = savedMode,
@@ -500,7 +648,15 @@ class MainActivity : ComponentActivity() {
             directProvider = savedProvider,
             directModel = prefs.getString(KEY_DIRECT_MODEL, savedProvider.defaultModel) ?: savedProvider.defaultModel,
             directCustomBaseUrl = prefs.getString(KEY_DIRECT_CUSTOM_BASE_URL, "") ?: "",
+            customProviderId = prefs.getString(KEY_CUSTOM_PROVIDER_ID, "") ?: "",
+            customProviderName = prefs.getString(KEY_CUSTOM_PROVIDER_NAME, "") ?: "",
             lowRamMode = prefs.getBoolean(KEY_LOW_RAM_MODE, false),
+            sttEngine = savedStt,
+            sttLanguage = prefs.getString(KEY_STT_LANGUAGE, VoiceEngineConfig.DEFAULT_STT_LANGUAGE)
+                ?: VoiceEngineConfig.DEFAULT_STT_LANGUAGE,
+            sttServerUrl = prefs.getString(KEY_STT_SERVER_URL, VoiceEngineConfig.DEFAULT_STT_SERVER_URL)
+                ?: VoiceEngineConfig.DEFAULT_STT_SERVER_URL,
+            continuousVoiceLoop = prefs.getBoolean(KEY_CONTINUOUS_VOICE_LOOP, false),
         ).sanitized()
     }
 
@@ -519,7 +675,13 @@ class MainActivity : ComponentActivity() {
             .putString(KEY_DIRECT_PROVIDER, s.directProvider.name)
             .putString(KEY_DIRECT_MODEL, s.directModel)
             .putString(KEY_DIRECT_CUSTOM_BASE_URL, s.directCustomBaseUrl)
+            .putString(KEY_CUSTOM_PROVIDER_ID, s.customProviderId)
+            .putString(KEY_CUSTOM_PROVIDER_NAME, s.customProviderName)
             .putBoolean(KEY_LOW_RAM_MODE, s.lowRamMode)
+            .putString(KEY_STT_ENGINE, s.sttEngine.name)
+            .putString(KEY_STT_LANGUAGE, s.sttLanguage)
+            .putString(KEY_STT_SERVER_URL, s.sttServerUrl)
+            .putBoolean(KEY_CONTINUOUS_VOICE_LOOP, s.continuousVoiceLoop)
             .apply()
     }
 
@@ -545,6 +707,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val HF_TOKEN_SLOT = "hf:token"
         private const val PREFS_SETTINGS = "freefall_settings"
         private const val PREFS_CONSENT = "freefall_consent"
         private const val KEY_BRAIN_URL = "brain_url"
@@ -559,7 +722,14 @@ class MainActivity : ComponentActivity() {
         private const val KEY_DIRECT_PROVIDER = "direct_provider"
         private const val KEY_DIRECT_MODEL = "direct_model"
         private const val KEY_DIRECT_CUSTOM_BASE_URL = "direct_custom_base_url"
+        private const val KEY_CUSTOM_PROVIDER_ID = "custom_provider_id"
+        private const val KEY_CUSTOM_PROVIDER_NAME = "custom_provider_name"
+        private const val KEY_CUSTOM_PROFILES = "custom_profiles_json"
         private const val KEY_LOW_RAM_MODE = "low_ram_mode"
+        private const val KEY_STT_ENGINE = "stt_engine"
+        private const val KEY_STT_LANGUAGE = "stt_language"
+        private const val KEY_STT_SERVER_URL = "stt_server_url"
+        private const val KEY_CONTINUOUS_VOICE_LOOP = "continuous_voice_loop"
         private const val KEY_HAS_ACCEPTED = "has_accepted"
         private const val KEY_ACCEPTED_RECIPIENTS = "accepted_recipients"
     }

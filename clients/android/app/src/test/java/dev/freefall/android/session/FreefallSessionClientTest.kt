@@ -293,6 +293,35 @@ class FreefallSessionClientTest {
         client.disconnect()
     }
 
+    @Test
+    fun customProviderResolvesSlotKeyAndDisplaysName() {
+        val keys = dev.freefall.android.direct.InMemoryApiKeyStore()
+        val slot = dev.freefall.android.direct.ApiKeyStore.customKeySlot("groq-1")
+        keys.saveKeyForId(slot, "gsk-test-slot-secret-1234")
+        val client = FreefallSessionClient(
+            consentStore = ConsentStore(InMemoryConsentPersistence()),
+            apiKeyStore = keys,
+        )
+        client.connect(
+            AgentSettings(
+                connectionMode = dev.freefall.android.direct.ConnectionMode.DIRECT_API,
+                directProvider = dev.freefall.android.direct.DirectProvider.CUSTOM_OPENAI,
+                directModel = "llama-3.3-70b-versatile",
+                directCustomBaseUrl = "https://api.groq.com/openai/v1",
+                customProviderId = "groq-1",
+                customProviderName = "Groq",
+            ),
+        )
+        val st = client.state.value
+        assertEquals(ConnectionState.CONNECTED, st.connectionState)
+        assertEquals("Groq", st.customProviderName)
+        assertEquals("groq-1", st.customProviderId)
+        assertNotNull(st.pendingDisclosure)
+        assertTrue(st.pendingDisclosure!!.summary.contains("Groq"))
+        assertTrue(st.pendingDisclosure!!.summary.contains("api.groq.com"))
+        client.disconnect()
+    }
+
     private fun waitForEnvelope(
         queue: LinkedBlockingQueue<String>,
         expectedType: String,

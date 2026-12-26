@@ -11,41 +11,53 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Storage interface for per-provider API keys.
+ * Storage interface for per-provider and per-custom-profile API keys.
  * Implementations must NEVER log keys or include raw keys in exception messages.
  */
 interface ApiKeyStore {
-    fun saveKey(provider: DirectProvider, apiKey: String)
-    fun getKey(provider: DirectProvider): String?
-    fun deleteKey(provider: DirectProvider)
-    fun hasKey(provider: DirectProvider): Boolean = !getKey(provider).isNullOrBlank()
+    fun saveKeyForId(slotId: String, key: String)
+    fun getKeyForId(slotId: String): String?
+    fun deleteKeyForId(slotId: String)
+    fun hasKeyForId(slotId: String): Boolean = !getKeyForId(slotId).isNullOrBlank()
+
+    fun saveKey(provider: DirectProvider, apiKey: String) = saveKeyForId(provider.name, apiKey)
+    fun getKey(provider: DirectProvider): String? = getKeyForId(provider.name)
+    fun deleteKey(provider: DirectProvider) = deleteKeyForId(provider.name)
+    fun hasKey(provider: DirectProvider): Boolean = hasKeyForId(provider.name)
     fun configuredProviders(): Set<DirectProvider> =
         DirectProvider.entries.filter { hasKey(it) }.toSet()
+
+    companion object {
+        /** Canonical key slot for a saved [CustomProviderProfile]. */
+        fun customKeySlot(profileId: String): String = "custom:${profileId.trim()}"
+    }
 }
 
 /** Pure-JVM in-memory [ApiKeyStore] for tests and offline previews. */
 class InMemoryApiKeyStore(
     initial: Map<DirectProvider, String> = emptyMap(),
 ) : ApiKeyStore {
-    private val keys = mutableMapOf<DirectProvider, String>()
+    private val keys = mutableMapOf<String, String>()
 
     init {
         initial.forEach { (provider, key) -> saveKey(provider, key) }
     }
 
-    override fun saveKey(provider: DirectProvider, apiKey: String) {
-        val trimmed = apiKey.trim()
+    override fun saveKeyForId(slotId: String, key: String) {
+        val cleanSlot = slotId.trim()
+        if (cleanSlot.isEmpty()) return
+        val trimmed = key.trim()
         if (trimmed.isEmpty()) {
-            keys.remove(provider)
+            keys.remove(cleanSlot)
         } else {
-            keys[provider] = trimmed
+            keys[cleanSlot] = trimmed
         }
     }
 
-    override fun getKey(provider: DirectProvider): String? = keys[provider]
+    override fun getKeyForId(slotId: String): String? = keys[slotId.trim()]
 
-    override fun deleteKey(provider: DirectProvider) {
-        keys.remove(provider)
+    override fun deleteKeyForId(slotId: String) {
+        keys.remove(slotId.trim())
     }
 }
 
@@ -56,10 +68,12 @@ class InMemoryApiKeyStore(
 class AndroidKeystoreApiKeyStore(context: Context) : ApiKeyStore {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    override fun saveKey(provider: DirectProvider, apiKey: String) {
-        val trimmed = apiKey.trim()
+    override fun saveKeyForId(slotId: String, key: String) {
+        val cleanSlot = slotId.trim()
+        if (cleanSlot.isEmpty()) return
+        val trimmed = key.trim()
         if (trimmed.isEmpty()) {
-            deleteKey(provider)
+            deleteKeyForId(cleanSlot)
             return
         }
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -69,14 +83,19 @@ class AndroidKeystoreApiKeyStore(context: Context) : ApiKeyStore {
         val encoded = Base64.encodeToString(iv, Base64.NO_WRAP) +
             ":" +
             Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        prefs.edit().putString(prefKey(provider), encoded).apply()
+        prefs.edit().putString(prefKey(cleanSlot), encoded).apply()
     }
 
-    override fun getKey(provider: DirectProvider): String? {
-        val stored = prefs.getString(prefKey(provider), null) ?: return null
+    override fun getKeyForId(slotId: String): String? {
+        val cleanSlot = slotId.trim()
+        if (cleanSlot.isEmpty()) return null
+        val stored = prefs.getString(prefKey(cleanSlot), null)
+            // Seamless read fallback for Round 1/2 entries stored under `api_key_<lowercase provider>`.
+            ?: prefs.getString(legacyPrefKey(cleanSlot), null)
+            ?: return null
         val parts = stored.split(':', limit = 2)
         if (parts.size != 2) {
-            deleteKey(provider)
+            deleteKeyForId(cleanSlot)
             return null
         }
         return try {
@@ -86,16 +105,25 @@ class AndroidKeystoreApiKeyStore(context: Context) : ApiKeyStore {
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8).takeIf { it.isNotBlank() }
         } catch (_: Exception) {
-            deleteKey(provider)
+            deleteKeyForId(cleanSlot)
             null
         }
     }
 
-    override fun deleteKey(provider: DirectProvider) {
-        prefs.edit().remove(prefKey(provider)).apply()
+    override fun deleteKeyForId(slotId: String) {
+        val cleanSlot = slotId.trim()
+        if (cleanSlot.isEmpty()) return
+        prefs.edit()
+            .remove(prefKey(cleanSlot))
+            .remove(legacyPrefKey(cleanSlot))
+            .apply()
     }
 
-    private fun prefKey(provider: DirectProvider): String = "api_key_${provider.name.lowercase()}"
+    private fun prefKey(slotId: String): String =
+        "api_key_slot_${slotId.lowercase().replace(Regex("""[^a-z0-9_:-]"""), "_")}"
+
+    private fun legacyPrefKey(slotId: String): String =
+        "api_key_${slotId.lowercase()}"
 
     private fun getOrCreateMasterKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }

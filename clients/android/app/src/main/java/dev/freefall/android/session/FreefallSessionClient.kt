@@ -118,6 +118,8 @@ data class SessionUiState(
     val connectionMode: ConnectionMode = ConnectionMode.HOST_BRAIN,
     val directProvider: DirectProvider = DirectProvider.GEMINI,
     val directModel: String = DirectProvider.GEMINI.defaultModel,
+    val customProviderId: String = "",
+    val customProviderName: String = "",
     val lowRamMode: Boolean = false,
     val isOfflineDemo: Boolean = false,
     val consentGranted: Boolean = false,
@@ -256,8 +258,17 @@ class FreefallSessionClient(
         webSocket = okHttpClient.newWebSocket(request, SessionSocketListener())
     }
 
+    private fun resolveDirectApiKey(config: dev.freefall.android.direct.DirectApiConfig): String {
+        if (config.provider == DirectProvider.CUSTOM_OPENAI && config.customProviderId.isNotBlank()) {
+            val slotKey = apiKeyStore.getKeyForId(ApiKeyStore.customKeySlot(config.customProviderId))
+            if (!slotKey.isNullOrBlank()) return slotKey.trim()
+        }
+        return apiKeyStore.getKey(config.provider).orEmpty().trim()
+    }
+
     private fun connectDirectApi(sanitized: AgentSettings) {
         val config = sanitized.directConfig()
+        val label = config.displayLabel()
         val baseUrl = config.resolvedBaseUrl()
         val urlErr = DirectProviderClient.validateEndpointUrl(
             url = baseUrl,
@@ -268,9 +279,9 @@ class FreefallSessionClient(
             return
         }
 
-        val apiKey = apiKeyStore.getKey(config.provider).orEmpty().trim()
+        val apiKey = resolveDirectApiKey(config)
         if (config.provider.requiresApiKey && apiKey.isEmpty()) {
-            failWithError("No API key saved for ${config.provider.displayName}. Open the API Key tab to add one.")
+            failWithError("No API key saved for $label. Open the API Key tab to add one.")
             return
         }
 
@@ -293,17 +304,24 @@ class FreefallSessionClient(
         )
         val needsConsent = consentStore.needsConsent(recipients)
         val ramNote = if (sanitized.lowRamMode) " · Low-RAM AX-only" else ""
+        val sessionTag = if (config.customProviderId.isNotBlank()) {
+            "direct-custom-${config.customProviderId}"
+        } else {
+            "direct-${config.provider.name.lowercase()}"
+        }
 
         _state.value = SessionUiState(
             connectionState = ConnectionState.CONNECTED,
-            statusLabel = if (needsConsent) "Consent required" else "Ready (${config.provider.displayName})",
-            sessionId = "direct-${config.provider.name.lowercase()}",
-            brainVersion = "${config.provider.displayName}:${config.resolvedModel()}",
+            statusLabel = if (needsConsent) "Consent required" else "Ready ($label)",
+            sessionId = sessionTag,
+            brainVersion = "$label:${config.resolvedModel()}",
             brainUrl = baseUrl,
             mode = sanitized.mode,
             connectionMode = ConnectionMode.DIRECT_API,
             directProvider = config.provider,
             directModel = config.resolvedModel(),
+            customProviderId = config.customProviderId,
+            customProviderName = config.customProviderName,
             lowRamMode = sanitized.lowRamMode,
             isOfflineDemo = false,
             consentGranted = !needsConsent,
@@ -311,7 +329,7 @@ class FreefallSessionClient(
             feed = listOf(
                 entry(
                     FeedKind.SYSTEM,
-                    "Direct API ready: ${config.provider.displayName} · ${config.resolvedModel()}$ramNote. ${report.summary}",
+                    "Direct API ready: $label · ${config.resolvedModel()}$ramNote. ${report.summary}",
                 ),
             ),
         )
@@ -360,7 +378,7 @@ class FreefallSessionClient(
         val report = _state.value.pendingDisclosure ?: return
         consentStore.accept(report.recipients)
         val readyLabel = if (_state.value.connectionMode == ConnectionMode.DIRECT_API) {
-            "Ready (${_state.value.directProvider.displayName})"
+            "Ready (${currentSettings.directConfig().displayLabel()})"
         } else {
             "Ready"
         }
@@ -531,6 +549,8 @@ class FreefallSessionClient(
                 connectionMode = currentSettings.connectionMode,
                 directProvider = currentSettings.directProvider,
                 directModel = currentSettings.directModel,
+                customProviderId = currentSettings.customProviderId,
+                customProviderName = currentSettings.customProviderName,
                 lowRamMode = currentSettings.lowRamMode,
             )
         }
@@ -912,9 +932,10 @@ class FreefallSessionClient(
         }
 
         val config = currentSettings.directConfig()
-        val apiKey = apiKeyStore.getKey(config.provider).orEmpty().trim()
+        val label = config.displayLabel()
+        val apiKey = resolveDirectApiKey(config)
         if (config.provider.requiresApiKey && apiKey.isEmpty()) {
-            appendFeed(FeedKind.ERROR, "Missing API key for ${config.provider.displayName}.")
+            appendFeed(FeedKind.ERROR, "Missing API key for $label.")
             return
         }
 
@@ -925,7 +946,7 @@ class FreefallSessionClient(
         _state.update {
             it.copy(
                 activeTaskTitle = prompt,
-                statusLabel = "Thinking (${config.provider.displayName})…",
+                statusLabel = "Thinking ($label)…",
                 feed = it.feed + entry(FeedKind.USER, prompt),
             )
         }
@@ -957,7 +978,7 @@ class FreefallSessionClient(
             if (result.replyText.isNotBlank()) {
                 _state.update {
                     it.copy(
-                        statusLabel = "Ready (${config.provider.displayName})",
+                        statusLabel = "Ready ($label)",
                         lastAnswer = result.replyText,
                         errorMessage = null,
                         feed = it.feed + entry(
@@ -970,7 +991,7 @@ class FreefallSessionClient(
                     onSpeakText?.invoke(result.replyText)
                 }
             } else {
-                _state.update { it.copy(statusLabel = "Ready (${config.provider.displayName})", errorMessage = null) }
+                _state.update { it.copy(statusLabel = "Ready ($label)", errorMessage = null) }
             }
 
             // Route every model-proposed command through the exact same client-side CommandGuard.
