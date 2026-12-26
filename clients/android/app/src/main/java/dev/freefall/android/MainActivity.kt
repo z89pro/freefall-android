@@ -244,45 +244,27 @@ class MainActivity : ComponentActivity() {
                     settings = settings,
                     permissions = permissions,
                     voiceState = voiceState,
-                    isScreenSharing = captureRunning,
                     acceptedRecipientsCount = acceptedRecipientsCount,
                     configuredProviders = configuredProviders,
                     customProfiles = customProfiles,
                     configuredCustomProfileIds = configuredCustomProfileIds,
-                    hasHfToken = hasHfToken,
-                    localModelFiles = localModelFiles,
-                    activeDownload = activeDownload,
-                    onConnect = { connectSession(settings) },
                     onConnectWithSettings = { updated ->
                         applySettings(updated)
                         sessionClient.updateSettings(settings)
                         connectSession(settings)
                     },
                     onStartDemo = { startOfflineDemo() },
-                    onDisconnect = { disconnectSession() },
                     onEmergencyStop = { sessionClient.emergencyStop("Stopped by user") },
-                    onSelectMode = { mode, driveConsent ->
-                        val updated = settings.copy(
-                            mode = mode,
-                            driveConsentGranted = driveConsent,
-                        )
-                        applySettings(updated)
-                        sessionClient.updateMode(mode, driveConsent)
-                    },
                     onSendPrompt = { prompt ->
                         spokenReply.stop()
                         sessionClient.sendText(prompt, spoken = false)
                     },
                     onTogglePushToTalk = { togglePushToTalk() },
-                    onRequestScreenCapture = { requestScreenCapture() },
                     onOpenAccessibilitySettings = { openAccessibilitySettings() },
                     onRequestMicrophone = { requestMicrophonePermission(startAfterGrant = false) },
-                    onRequestNotifications = { requestNotificationPermission() },
-                    onRequestOverlay = { requestOverlayPermission() },
                     onSaveSettings = { updated ->
                         applySettings(updated)
                         sessionClient.updateSettings(settings)
-                        syncOverlayVisibility(uiState.connectionState, uiState.isOfflineDemo)
                     },
                     onSaveApiKey = { provider, key ->
                         apiKeyStore.saveKey(provider, key)
@@ -323,37 +305,11 @@ class MainActivity : ComponentActivity() {
                         apiKeyStore.deleteKeyForId(ApiKeyStore.customKeySlot(profileId))
                         refreshKeyStates()
                     },
-                    onTestConnection = { config, keyOverride ->
-                        directProviderClient.testKey(config, resolveKeyForConfig(config, keyOverride))
-                    },
                     onFetchModels = { config, keyOverride ->
                         directProviderClient.fetchAndProbeModels(config, resolveKeyForConfig(config, keyOverride))
                     },
                     onProbeModel = { config, keyOverride, modelId ->
                         directProviderClient.probeModel(config, resolveKeyForConfig(config, keyOverride), modelId)
-                    },
-                    onSaveHfToken = { token ->
-                        apiKeyStore.saveKeyForId(HF_TOKEN_SLOT, token)
-                        refreshKeyStates()
-                    },
-                    onDeleteHfToken = {
-                        apiKeyStore.deleteKeyForId(HF_TOKEN_SLOT)
-                        refreshKeyStates()
-                    },
-                    onListHfFiles = { url, tokenOverride ->
-                        val tok = tokenOverride?.takeIf { it.isNotBlank() } ?: apiKeyStore.getKeyForId(HF_TOKEN_SLOT)
-                        hfDownloader.listRepoModelFiles(url, tok)
-                    },
-                    onDownloadHfFile = { file, tokenOverride ->
-                        startHfDownload(file, tokenOverride)
-                    },
-                    onCancelHfDownload = {
-                        downloadJob?.cancel()
-                        downloadJob = null
-                    },
-                    onDeleteLocalModel = { fileName ->
-                        HfModelDownloader.deleteLocalModel(modelsDir, fileName)
-                        refreshLocalModels()
                     },
                     onRevokeConsent = {
                         consentStore.revokeAll()
